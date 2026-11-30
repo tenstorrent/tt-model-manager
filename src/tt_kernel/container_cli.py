@@ -16,13 +16,16 @@ looks like the rest of the tool. The modules underneath (``build``, ``container`
 from __future__ import annotations
 
 import errno
+import hashlib
+import json
 import re
 import shlex
 import shutil
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 from . import MANIFEST_NAME, compat, console, container, hub, localdb, oci
 from .boot_progress import BootTracker, diagnose_boot, summarize
@@ -1350,6 +1353,115 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
     card_rows = getattr(launcher, "card_rows", None)
     console.console.print(_ready_card(name, endpoint, what,
                                       card_rows(manifest, profile) if card_rows else None))
+
+
+def fit_files(manifest: Manifest, profile: str, *, target: Optional[str] = None):
+    """``(dir, key)`` of a group's fit check files: one set per image and group config."""
+    ref = container.image_ref(manifest)
+    digest = container.loaded_digest(ref)
+    if digest is None:
+        raise ContainerCliError(f"image {ref} is not loaded. Pull the package first:  "
+                                f"tt-model pull {target or manifest.name}")
+    spec = manifest.container
+    assert spec is not None
+    # Everything the check boots (each member's args, env and KV cap, tt_config, the profile's
+    # env), at a fixed port: a change to any of it is a different group and is checked again.
+    fixed = spec.resolve_profile(profile).model_copy(update={"port": DEFAULT_PORT})
+    env = launcher_for(spec.kind).serve_env(manifest, fixed)
+    config = hashlib.sha256(json.dumps(env, sort_keys=True).encode()).hexdigest()[:12]
+    return (container.model_cache_dir(manifest) / "fit",
+            f"{fixed.name}.{digest.split(':')[-1][:12]}.{config}")
+
+
+def fit_check(manifest: Manifest, *, profile_name: Optional[str], port: int, chips: Sequence[int],
+              instance: str, target: Optional[str] = None) -> Dict[str, object]:
+    """Boot a co-host group on ``chips`` with tt-cohost's fit check and return its verdict.
+
+    A ``shared`` verdict is kept per image and group config, so the next deploy of the same
+    group skips the trial boot; any other verdict is checked again the next time. Raises when
+    tt-cohost gave no verdict about the fit (see ``_fit_verdict``).
+    """
+    spec = manifest.container
+    assert spec is not None
+    launcher = launcher_for(spec.kind)
+    profile = spec.resolve_profile(profile_name).model_copy(update={"port": port})
+    ref = container.image_ref(manifest)
+    fit_dir, key = fit_files(manifest, profile.name, target=target)
+    kept = fit_dir / f"{key}.shared.json"
+    if kept.is_file():
+        return {**json.loads(kept.read_text()), "cached": True}
+
+    container.ensure_mount_sources(manifest)
+    fit_dir.mkdir(parents=True, exist_ok=True)
+    (fit_dir / f"{key}.group.json").write_text(json.dumps(launcher.group_config(manifest, profile)))
+    out, log = fit_dir / f"{key}.verdict.json", fit_dir / f"{key}.log"
+    out.unlink(missing_ok=True)
+    # /cache is the model's cache dir, mounted by compose_run: the config goes in, the verdict out
+    argv = launcher.fit_argv(f"/cache/fit/{key}.group.json", f"/cache/fit/{key}.verdict.json",
+                             f"/cache/fit/{key}.work")
+    name = container.container_name(manifest, profile, f"{instance}-fit")
+    if container.container_exists(name):
+        container.remove(name, force=True)
+    run = container.compose_run(manifest, profile, argv, launcher.serve_env(manifest, profile),
+                                detach=False, device_ids=list(chips), instance=f"{instance}-fit",
+                                rootless=container.docker_is_rootless())
+    rc: object
+    with open(log, "w") as f:
+        try:
+            rc = subprocess.run(run, stdout=f, stderr=subprocess.STDOUT,
+                                timeout=container.ready_timeout_s()).returncode
+        except subprocess.TimeoutExpired:
+            container.stop(name, image=ref)
+            rc = "timeout"
+    if container.container_exists(name):
+        container.remove(name, force=True)
+    verdict = _fit_verdict(out, rc, log, instance=instance, chips=chips)
+    verdict["log"] = str(log)   # the group's own log is in {key}.work next to it
+    if verdict["verdict"] == "shared":
+        kept.write_text(json.dumps(verdict))
+    return verdict
+
+
+def _fit_verdict(out: Path, rc: object, log: Path, *, instance: str,
+                 chips: Sequence[int]) -> Dict[str, object]:
+    """tt-cohost's verdict, when it is one about the fit: ``shared``, or ``separate`` naming the
+    member that failed. Anything else (no verdict file, a crash, a timeout, a fit module the
+    image lacks, a device fault) raises with the log path, so it never sends a group to
+    separate chips."""
+    try:
+        verdict = json.loads(out.read_text()) if out.is_file() else None
+    except ValueError:
+        verdict = None
+    if not isinstance(verdict, dict):
+        verdict = None
+    failure = (verdict or {}).get("failure")
+    failure = failure if isinstance(failure, dict) else {}
+    chip_list = ",".join(map(str, chips))
+    if verdict and (verdict.get("device_fault") or failure.get("phase") == "open"):
+        # separate chips would only hide a device problem
+        raise ContainerCliError(
+            f"{instance}: the fit check could not use chips {chip_list} ({failure.get('error')}). "
+            f"That is the device, not the fit: reset the chips (tt-smi -r) and run deploy up "
+            f"again. Log: {log}")
+    if rc == 0 and verdict and (verdict.get("verdict") == "shared" or (
+            verdict.get("verdict") == "separate" and failure.get("member"))):
+        return verdict
+    text = log.read_text(errors="replace") if log.is_file() else ""
+    hint = ""
+    if re.search(r"No module named '?tt_cohost\.fit", text):
+        why = "this image's tt-cohost has no fit check (python -m tt_cohost.fit)"
+        hint = (". Serve the group without it (--placement shared) or its members on their own "
+                "chips (--placement separate)")
+    elif rc == "timeout":
+        why = f"the fit check did not finish in {container.ready_timeout_s()} s"
+    elif verdict and verdict.get("verdict") == "separate":
+        why = f"the fit check names no member that failed ({verdict.get('reason')})"
+    else:
+        tail = [line for line in text.splitlines() if line.strip()][-1:]
+        why = f"the fit check ended (exit {rc}) without a verdict" + (f": {tail[0]}" if tail else "")
+    raise ContainerCliError(
+        f"{instance}: {why}. deploy moves a group to separate chips only on a verdict from "
+        f"tt-cohost, so it stops here{hint}. Log: {log}")
 
 
 def _host_summary(reqs) -> Optional[str]:
