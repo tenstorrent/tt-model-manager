@@ -1458,7 +1458,13 @@ def login(
     token: Optional[str] = typer.Option(None, help="HF token; omit for interactive login."),
 ) -> None:
     """Log in to Hugging Face (reuses HF's token store)."""
-    auth.login(token=token)
+    from huggingface_hub.errors import DeviceCodeError
+
+    try:
+        auth.login(token=token)
+    except DeviceCodeError as exc:
+        console.raw()  # end HF's unterminated "Waiting for authorization..." line
+        raise _err(f"Login failed: {exc}")
     me = auth.whoami()
     if me:
         typer.secho(f"Logged in as {me.get('name')}", fg=typer.colors.GREEN)
