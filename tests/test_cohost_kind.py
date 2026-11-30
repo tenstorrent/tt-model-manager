@@ -399,6 +399,13 @@ def test_the_image_default_command_serves_the_default_profile(staged):
     assert "exec python -m tt_cohost.launch" in serve and "TT_COHOST_CONFIG=" in serve
 
 
+def test_the_image_usage_text_publishes_every_port(staged):
+    """Run with plain docker, the group listens on each member's port and the status port."""
+    serve = (staged.ctx / "serve-default.sh").read_text()
+    published = [line.split()[1] for line in serve.splitlines() if line.strip().startswith("--publish")]
+    assert published == ["8000:8000", "8001:8001", "8002:8002"]
+
+
 def test_a_from_image_build_passes_no_metal_context(staged):
     argv = build.build_argv(staged)
     assert "--build-context" not in argv and argv[-1] == str(staged.ctx)
