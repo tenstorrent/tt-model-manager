@@ -42,10 +42,12 @@ runtime:
     - {name: gptoss, kind: vllm, model: openai/gpt-oss-20b, port_offset: 0}
     - {name: llama8b, kind: vllm, model: meta-llama/Llama-3.1-8B-Instruct, port_offset: 1,
        kv_tokens: 65536, preload: "models.cohost_llm.fit:tt_transformers"}
+  profiles:                     # optional: profile name -> the members it serves
+    gptoss-llama: [gptoss, llama8b]
   tt_config: {fabric_config: FABRIC_1D_RING, trace_region_size: 950000000}
 serve: {port: 8000}
 serve_profiles:
-  - {name: p150x4, hardware: p150x4, mesh_device: P150x4}
+  - {name: gptoss-llama, hardware: p150x4, mesh_device: P150x4}
 ```
 
 | field | meaning |
@@ -55,6 +57,7 @@ serve_profiles:
 | `runtime.packages` | extra requirements the members need on top of the base, installed with `--no-deps` |
 | `runtime.code` | extra code (`root` is a local path or `{repo, ref}`), staged into `code/` like `source.extra_code` |
 | `runtime.members` | `name`, `kind` (`vllm` or `app`; a mixed group lists its vLLM members first), `model`, `port_offset`, and optional `args`, `env`, `kv_tokens`, `app`, `preload` |
+| `runtime.profiles` | which members each serve profile runs; a profile not listed runs them all |
 | `runtime.tt_config` | the device settings the one mesh opens with |
 
 An app member (`kind: app`) is a model with its own HTTP API: `app: module:factory` names a
@@ -63,9 +66,6 @@ Members written for tt-model's earlier built-in runtime import `tt_kernel.cohost
 tt-cohost resolves that name to its own module, so they build and serve unchanged.
 `package` imports every preload hook and app factory inside the image, right after the
 launcher, so a member that cannot load fails the build with its own error instead of the serve.
-
-A package is one tested group: every serve profile serves all of its members, and a
-different set of members (GPT-OSS + Llama, GPT-OSS + Qwen) is a separate package.
 
 A member's port is the serve port plus its `port_offset`; the status port is the one after
 the highest member port. `serve` looks for a free run of ports wide enough for all of them.

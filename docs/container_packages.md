@@ -181,8 +181,8 @@ publishing `device_count: 1` with nothing said. Box names (`QB2`, `T3K`, `TG`) b
   optional `args`, `env`, `kv_tokens`, `app`, and `preload`, a `module:function` the host
   calls before that member's model is built), `base_image` (the package image every member
   runs in) and `tt_cohost` (`{repo, ref}`, pinned to a sha at package time). Optional:
-  `tt_config` (the device settings the one mesh opens with), `packages` and `code`
-  (`[{root, paths}]`). Every serve profile serves all the members. `tt-model package` builds
+  `profiles` (profile name -> the members it serves), `tt_config` (the device settings the
+  one mesh opens with), `packages` and `code` (`[{root, paths}]`). `tt-model package` builds
   it FROM `base_image` with no tt-metal build, so this kind takes no `source:` block. See
   [cohost.md](cohost.md).
 

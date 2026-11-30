@@ -133,8 +133,6 @@ def test_compose_run_publishes_every_member_port(manifest, tmp_path):
                   {"name": "b", "kind": "vllm", "model": "m"}]}, "distinct"),
     ({"members": [{"name": "a", "kind": "vllm", "model": "m", "port_offset": -1}]}, ">= 0"),
     ({"members": [{"name": "a", "kind": "vllm", "model": "m"}], "gpus": 1}, "not valid"),
-    # one tested group per package: a different set of members is a different package
-    ({"members": [{"name": "a", "kind": "vllm", "model": "m"}], "profiles": {"p": ["a"]}}, "not valid"),
     ({"members": [{"name": "a", "kind": "app"}]}, "needs app"),
     ({"members": [{"name": "b", "kind": "app", "app": "x:y"},
                   {"name": "a", "kind": "vllm", "model": "m", "port_offset": 1}]}, "vllm members before"),
@@ -209,6 +207,44 @@ def test_deploy_reserves_a_cohost_instance_whole_port_range(gapped, tmp_path, mo
     _, plan = cli._deploy_plan(str(tmp_path / "d.yaml"))
     group, nxt = plan
     assert group.port == 20000 and nxt.port == 20004
+
+
+@pytest.fixture
+def two_groups(tmp_path):
+    """One image, two serve profiles that each serve a different pair of members."""
+    m = _group(tmp_path, MEMBERS)
+    m.container.runtime["profiles"] = {"gptoss-llama": ["gptoss", "llama8b"], "gptoss-qwen": ["gptoss", "qwen32b"]}
+    m.container.serve_profiles = [m.container.serve_profiles[0].model_copy(update={"name": n})
+                                  for n in ("gptoss-llama", "gptoss-qwen", "all")]
+    m.container.default_profile = "gptoss-llama"
+    return m
+
+
+def test_a_runtime_profile_serves_only_its_members(two_groups):
+    launcher = CohostLauncher()
+    rt = two_groups.container.runtime
+    assert [m["name"] for m in launcher.members(rt, "gptoss-qwen")] == ["gptoss", "qwen32b"]
+    assert len(launcher.members(rt, "all")) == 3   # a profile not in the map serves every member
+    profile = two_groups.container.resolve_profile("gptoss-qwen")
+    assert container.published_ports(two_groups, profile) == [21000, 21002, 21003]
+
+
+@pytest.mark.parametrize("profiles, match", [
+    ({"p": ["zz"]}, "unknown member"),
+    ({"p": []}, "no members"),
+])
+def test_bad_runtime_profiles_are_refused(profiles, match):
+    runtime = {"members": [{"name": "a", "kind": "vllm", "model": "m"}], "profiles": profiles}
+    with pytest.raises(LauncherError, match=match):
+        CohostLauncher().members(runtime, "p")
+
+
+def test_a_runtime_profile_that_names_no_serve_profile_is_refused(two_groups):
+    """A typo there would serve every member under the profile the author meant."""
+    rt = two_groups.container.runtime
+    rt["profiles"]["gptoss-qwem"] = rt["profiles"].pop("gptoss-qwen")
+    with pytest.raises(ContainerManifestError, match="name no serve profile"):
+        CohostLauncher().validate(two_groups.container)
 
 
 # Lines from real boots on one Blackhole chip / four: an app-only group (Whisper + S2 Pro +
