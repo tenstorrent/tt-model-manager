@@ -1308,8 +1308,8 @@ class CohostLauncher:
         return ports + [ports[-1] + 1]
 
     def card_members(self, runtime: Dict[str, object]) -> List[Tuple[str, str, int, Optional[str]]]:
-        """Each member's name, kind and port offset, and the ``model`` a client sends to a
-        vLLM member (its ``--served-model-name`` if its args set one)."""
+        """Each member's name, kind and port offset, and the ``model`` a client sends it (a
+        vLLM member's ``--served-model-name`` if its args set one; None for an app without one)."""
         rows = []
         for mem in self.members(runtime):
             args = [str(a) for a in mem.get("args") or []]
@@ -1317,7 +1317,7 @@ class CohostLauncher:
                           None)
             if "--served-model-name" in args[:-1]:
                 served = args[args.index("--served-model-name") + 1]
-            model = (served or str(mem["model"])) if mem["kind"] == "vllm" else None
+            model = served or (str(mem["model"]) if mem.get("model") else None)
             rows.append((str(mem["name"]), str(mem["kind"]), int(mem.get("port_offset", 0)), model))
         return rows
 
