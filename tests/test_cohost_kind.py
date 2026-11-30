@@ -175,6 +175,7 @@ def test_the_port_walk_error_names_the_range_it_checked(monkeypatch):
 
 def test_an_explicit_port_checks_every_port_the_group_serves(manifest, monkeypatch):
     """A busy member port is named before the image and weights, not by docker run."""
+    monkeypatch.setattr(container, "preflight", lambda **k: [])   # a host without a card, as in CI
     monkeypatch.setattr(container, "port_is_free", lambda p: p != 21001)
     with pytest.raises(container_cli.ContainerCliError, match="ports 21000, 21001, 21002, and 21001 is in use"):
         container_cli.serve_container(manifest, target="org/x", port=21000, no_weights=True)
