@@ -4,6 +4,8 @@
 """`tt-model deploy` with a co-host group: the fit check decides shared or separate chips."""
 
 import json
+import subprocess
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -127,6 +129,8 @@ def up(tmp_path, group, single, monkeypatch):
 
     def fit(m, **kw):
         calls["fits"].append((kw["instance"], kw["chips"]))
+        if isinstance(calls["verdict"], Exception):
+            raise calls["verdict"]
         return calls["verdict"]
     monkeypatch.setattr(container_cli, "fit_check", fit)
     monkeypatch.setattr(container_cli, "fit_files", lambda m, prof, target=None: (tmp_path / "fit", prof))
@@ -191,16 +195,25 @@ def test_no_fallback_for_a_group_that_does_not_fit_starts_nothing(up, group):
     assert "llama8b failed in compile" in out and "gptoss" in out and "--placement shared" in out
 
 
-def test_chips_that_do_not_open_stop_the_deploy_instead_of_falling_back(up):
-    """Seen on hardware: a dirty board fails the fit check in `open`; separate chips would hide it."""
+def test_a_fit_check_without_a_verdict_stops_the_deploy_instead_of_falling_back(up):
     run, calls = up
-    error = "Device 2: Timed out while waiting for active ethernet core 29-25 to become active again."
-    calls["verdict"] = {"verdict": "separate", "fits": False, "reason": f"llama8b failed in open: error: {error}",
-                        "failure": {"member": "llama8b", "phase": "open", "kind": "error", "error": error}}
+    calls["verdict"] = container_cli.ContainerCliError(
+        "llm: the fit check ended (exit 1) without a verdict: boom. deploy moves a group to separate "
+        "chips only on a verdict from tt-cohost, so it stops here. Log: /x/fit.log")
     res = run()
     out = " ".join(res.output.split())
     assert res.exit_code != 0 and calls["served"] == []
-    assert "could not open chips 0,1,2,3" in out and "tt-smi -r" in out
+    assert "without a verdict" in out and "Log: /x/fit.log" in out and "separate chips" in out
+    assert "serving llm-gptoss" not in out
+
+
+def test_a_group_instance_takes_no_args(up):
+    """They would reach tt_cohost.launch, which takes none, and the fit check would not boot them."""
+    run, calls = up
+    res = run("instances:\n  - {name: llm, model: org/group, args: [--max-model-len, '65536']}\n")
+    out = " ".join(res.output.split())
+    assert res.exit_code != 0 and calls["fits"] == [] and calls["served"] == []
+    assert "a co-host group takes no `args`" in out and "runtime.members[].args" in out
 
 
 def test_an_unknown_placement_is_refused(up):
@@ -220,14 +233,42 @@ def test_status_names_every_member_of_a_shared_group(up, group, tmp_path, monkey
     assert "gptoss http://127.0.0.1:20100 · llama8b http://127.0.0.1:20101" in res.output
 
 
-def test_down_also_stops_the_members_a_fallback_started(up, tmp_path, monkeypatch):
+def test_down_also_stops_the_members_a_fallback_started(up, single, tmp_path, monkeypatch):
     _file(tmp_path, GROUP_ONLY)
     stopped = []
+    monkeypatch.setattr(container_cli, "resolve_target", lambda model: single)
     monkeypatch.setattr(container_cli, "stop_container", lambda m, **kw: stopped.append(kw["instance"]))
     monkeypatch.setattr(container, "is_running", lambda name: name.endswith(".llm-llama8b"))
     res = CliRunner().invoke(cli.app, ["deploy", "down", "d.yaml"])
     assert res.exit_code == 0, res.output
     assert stopped == ["llm", "llm-llama8b"]
+
+
+def test_down_and_status_skip_a_fallback_package_that_was_never_pulled(up, group, single, tmp_path,
+                                                                       monkeypatch):
+    """org/llama was never pulled, so nothing of it can be running; that must not fail the file."""
+    _file(tmp_path, GROUP_ONLY)
+    stopped = []
+    pulled = {"org/group": group, "org/gptoss": single}
+
+    def require(model):
+        if model not in pulled:
+            raise cli._err(f"{model} is not a pulled container package")
+        return pulled[model]
+    monkeypatch.setattr(cli, "_require_container", require)
+    monkeypatch.setattr(container_cli, "resolve_target", pulled.get)
+    monkeypatch.setattr(container_cli, "stop_container", lambda m, **kw: stopped.append(kw["instance"]))
+    monkeypatch.setattr(container, "is_running", lambda name: name.endswith(".llm-gptoss"))
+    res = CliRunner().invoke(cli.app, ["deploy", "down", "d.yaml"])
+    assert res.exit_code == 0, res.output
+    assert stopped == ["llm", "llm-gptoss"]
+    name = container.container_name(single, single.container.resolve_profile("p300"), "llm-gptoss")
+    monkeypatch.setattr(cli, "_running_servers", lambda: [
+        {"name": name, "instance": "llm-gptoss", "repo": "org/gptoss", "chips": "0,1", "port": "20000",
+         "url": "http://127.0.0.1:20000"}])
+    res = CliRunner().invoke(cli.app, ["deploy", "status", "d.yaml"])
+    assert res.exit_code == 0, res.output
+    assert "llm-gptoss" in res.output and "not running" not in res.output
 
 
 # ------------------------------------------------------------------------ fit check
@@ -243,16 +284,24 @@ def fit_env(tmp_path, group, monkeypatch):
     monkeypatch.setattr(container, "docker_is_rootless", lambda: False)
     monkeypatch.setattr(container, "container_exists", lambda name: False)
 
+    state.update(rc=0, log="INFO fit: llama8b compile\n")
+
     class _Done:
-        returncode = 0
+        pass
 
     def fake_run(argv, **kw):
         state["runs"].append(argv)
+        out = argv[argv.index("--json") + 1].replace("/cache", str(tmp_path / "cache"), 1)
         if state["verdict"] is not None:
-            (tmp_path / "cache" / "fit" / f"p150x4.{'c' * 12}.verdict.json").write_text(json.dumps(state["verdict"]))
-        kw["stdout"].write("INFO fit: llama8b compile\n")
-        return _Done()
+            Path(out).write_text(json.dumps(state["verdict"]))
+        kw["stdout"].write(state["log"])
+        if state["rc"] == "timeout":
+            raise subprocess.TimeoutExpired(argv, 1)
+        done = _Done()
+        done.returncode = state["rc"]
+        return done
     monkeypatch.setattr(container_cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(container, "stop", lambda name, image=None: state.setdefault("stopped", name))
 
     def check():
         return container_cli.fit_check(group, profile_name=None, port=21000, chips=[0, 1, 2, 3],
@@ -264,7 +313,8 @@ def test_the_fit_check_boots_the_group_on_its_planned_chips(fit_env):
     check, state, fit_dir = fit_env
     assert check()["verdict"] == "shared"
     argv = state["runs"][0]
-    key = f"p150x4.{'c' * 12}"
+    key = argv[argv.index("--json") + 1].split("/")[-1][:-len(".verdict.json")]
+    assert key.startswith(f"p150x4.{'c' * 12}.")
     assert argv[-9:] == ["python", "-m", "tt_cohost.fit", "--config", f"/cache/fit/{key}.group.json",
                          "--json", f"/cache/fit/{key}.verdict.json", "--workdir", f"/cache/fit/{key}.work"]
     assert [argv[i + 1] for i, a in enumerate(argv) if a == "--device"] == [
@@ -289,8 +339,44 @@ def test_a_separate_verdict_is_checked_again_next_time(fit_env):
     assert len(state["runs"]) == 2
 
 
-def test_a_check_that_writes_no_verdict_counts_as_not_fitting(fit_env):
+def test_a_kept_verdict_is_for_the_same_group_config(fit_env, group):
+    """A member's args (or env, KV cap, tt_config) change what the check boots: check again."""
     check, state, _ = fit_env
-    state["verdict"] = None
-    verdict = check()
-    assert verdict["verdict"] == "separate" and "llama8b compile" in verdict["reason"]
+    check()
+    group.container.runtime["members"][1]["args"] = ["--max-model-len", "65536"]
+    again = check()
+    assert not again.get("cached") and len(state["runs"]) == 2
+
+
+@pytest.mark.parametrize("verdict, rc, log, match", [
+    (None, 1, "Traceback ...\nRuntimeError: boom\n", r"ended \(exit 1\) without a verdict: RuntimeError: boom"),
+    (None, 1, "ModuleNotFoundError: No module named 'tt_cohost.fit'\n", r"has no fit check.*--placement shared"),
+    (None, "timeout", "", r"did not finish in"),
+    # tt-cohost's report for a group that stopped before it was ready, with no member to blame
+    ({"verdict": "separate", "fits": False, "reason": "the group stopped before it was ready (exited)",
+      "failure": {"member": None, "phase": None, "kind": "error", "error": "killed"}}, 0, "",
+     r"names no member that failed"),
+    # the launcher died before the group existed: tt_cohost.fit exits 2 with no report
+    (None, 2, "tt_cohost.fit: the launcher exited (code 1) before the group existed\n", r"exit 2"),
+], ids=["crash", "no-fit-module", "timeout", "no-member", "launcher-died"])
+def test_anything_but_a_verdict_stops_with_the_log_path(fit_env, verdict, rc, log, match):
+    check, state, fit_dir = fit_env
+    state.update(verdict=verdict, rc=rc, log=log)
+    with pytest.raises(container_cli.ContainerCliError, match=match) as e:
+        check()
+    assert f"Log: {fit_dir}/" in str(e.value) and str(e.value).endswith(".log")
+    assert not list(fit_dir.glob("*.shared.json"))
+
+
+@pytest.mark.parametrize("failure, rc", [
+    ({"member": "llama8b", "phase": "open", "kind": "error",
+      "error": "Device 2: Timed out while waiting for active ethernet core 29-25 to become active again."}, 0),
+    ({"member": "llama8b", "phase": "load_model", "kind": "device", "error": "chip 2 needs a reset"}, 3),
+], ids=["open", "device-fault"])
+def test_chips_that_fail_stop_the_deploy_instead_of_falling_back(fit_env, failure, rc):
+    """Seen on hardware: a dirty board fails the fit check in `open`; separate chips would hide it."""
+    check, state, _ = fit_env
+    state.update(rc=rc, verdict={"verdict": "separate", "fits": False, "failure": failure,
+                                 "device_fault": failure["kind"] == "device"})
+    with pytest.raises(container_cli.ContainerCliError, match=r"could not use chips 0,1,2,3.*tt-smi -r"):
+        check()

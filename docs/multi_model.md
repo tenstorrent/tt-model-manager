@@ -79,12 +79,19 @@ A co-host package (`kind: cohost`) is one instance whose models share the instan
 Before it starts it, `up` runs tt-cohost's fit check: it boots the group on the planned chips
 and reports, per model, whether it loaded, compiled and captured its traces next to the others.
 
-- **It fits:** the group is served as planned. The verdict is kept per image and profile, so
-  the next `up` of the same image skips the trial boot.
+- **It fits:** the group is served as planned. The verdict is kept per image and group config
+  (every member's args, env and KV cap, and the device settings), so the next `up` of the same
+  group skips the trial boot.
 - **It does not fit:** `up` says which model failed, in which phase, and the error, then serves
   each model on its own chips instead: the instances listed under `separate:`, or else the
   package each member names as `standalone` in the co-host manifest. With neither, `up` stops
   before starting anything.
+- **No verdict:** the check crashed, timed out, or the image's tt-cohost has no fit check. `up`
+  stops with the check's log; it moves a group to separate chips only on tt-cohost's verdict.
+  Chips that fail to open stop it the same way: reset them (`tt-smi -r`) and run `up` again.
+
+A group instance takes no `args` in the deploy file: each member's args are in the group's
+manifest, so the fit check boots exactly what the serve runs.
 
 ```yaml
 deployment: llm-pair

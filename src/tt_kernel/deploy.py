@@ -113,6 +113,18 @@ def load(path: str) -> Deployment:
     return Deployment(name=str(raw.get("deployment") or Path(path).stem), instances=out)
 
 
+def refuse_group_args(dep: Deployment, manifests: Dict[str, Manifest]) -> None:
+    """A co-host group takes no instance ``args``: they would go to ``tt_cohost.launch``, which
+    takes none, and the fit check could not boot what the serve runs. Members' args are in the
+    group's manifest, which both use."""
+    for inst in dep.instances:
+        spec = manifests[inst.model].container
+        if inst.args and spec is not None and spec.kind == "cohost":
+            raise DeployError(
+                f"instance {inst.name}: a co-host group takes no `args`. Set each member's args in "
+                "the group's manifest (runtime.members[].args)")
+
+
 def separate_instances(inst: Instance, m: Manifest) -> List[Instance]:
     """What serves a co-host group's members on their own chips: the file's ``separate:`` list,
     else each member's ``standalone`` package from the manifest."""

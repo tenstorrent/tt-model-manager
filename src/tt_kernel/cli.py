@@ -2749,6 +2749,7 @@ def _plan_deployment(dep):
 
     try:
         manifests = {i.model: _require_container(i.model) for i in dep.instances}
+        deploy.refuse_group_args(dep, manifests)
         inventory = container.all_device_ids()
         claimed = container._claimed_devices(inventory)
         if claimed is None:
@@ -2780,21 +2781,18 @@ def _place_groups(dep, placements, placement: str):
                 container_cli.ensure_weights(p.manifest, p.instance.model,
                                              profile=p.manifest.container.resolve_profile(p.profile))
                 console.note(f"watch from another terminal:  tail -f {fit_dir / key}.log", marker="→")
-            with console.step(f"fit check: {p.instance.name} on chips {','.join(map(str, p.chips))}") as st:
-                verdict = container_cli.fit_check(
-                    p.manifest, profile_name=p.profile, port=p.port, chips=p.chips,
-                    instance=p.instance.name, target=p.instance.model)
-                fits = verdict.get("verdict") == "shared"
-                st.detail(("fits" if fits else "does not fit")
-                          + (" (kept from an earlier check)" if verdict.get("cached") else ""))
+            try:
+                with console.step(f"fit check: {p.instance.name} on chips {','.join(map(str, p.chips))}") as st:
+                    verdict = container_cli.fit_check(
+                        p.manifest, profile_name=p.profile, port=p.port, chips=p.chips,
+                        instance=p.instance.name, target=p.instance.model)
+                    fits = verdict["verdict"] == "shared"
+                    st.detail(("fits" if fits else "does not fit")
+                              + (" (kept from an earlier check)" if verdict.get("cached") else ""))
+            except container_cli.ContainerCliError as e:   # no verdict about the fit: never fall back
+                raise _err(str(e)) from None
             if fits:
                 continue
-            failure = verdict.get("failure") or {}
-            if isinstance(failure, dict) and failure.get("phase") == "open":
-                # the chips did not open: a device problem, which separate chips would only hide
-                raise _err(f"{p.instance.name}: the fit check could not open chips "
-                           f"{','.join(map(str, p.chips))} ({failure.get('error')}). That is the device, not "
-                           "the fit: reset the chips (tt-smi -r) and run deploy up again")
             console.note(deploy.fit_summary(p.instance.name, verdict), marker="!", style="warning")
             if verdict.get("log"):
                 console.note(f"fit check log: {verdict['log']}", marker="•")
@@ -2945,16 +2943,29 @@ def deploy_down(file: str = typer.Argument(..., help="Deployment file (YAML)."))
                                          instance=inst.name)
         # a co-host group's members, if `up` served them on separate chips
         listed = {i.name for i in dep.instances}
-        for inst in deploy.possible_instances(dep, manifests):
+        for inst, m in _possible_servers(dep, manifests):
             if inst.name in listed:
                 continue
-            m = _require_container(inst.model)
             assert m.container is not None
             if container.is_running(container.container_name(
                     m, m.container.resolve_profile(inst.profile), inst.name)):
                 container_cli.stop_container(m, profile_name=inst.profile, instance=inst.name)
     except (deploy.DeployError, container_cli.ContainerCliError, container.ContainerError) as e:
         raise _err(str(e))
+
+
+def _possible_servers(dep, manifests):
+    """Every instance ``up`` may have started, with its manifest. A fallback package that was
+    never pulled cannot be running, so it is left out instead of failing the whole file."""
+    from . import container_cli, deploy
+
+    listed = {i.name for i in dep.instances}
+    out = []
+    for inst in deploy.possible_instances(dep, manifests):
+        m = manifests[inst.model] if inst.name in listed else container_cli.resolve_target(inst.model)
+        if m is not None:
+            out.append((inst, m))
+    return out
 
 
 @deploy_app.command("status")
@@ -2968,8 +2979,7 @@ def deploy_status(file: str = typer.Argument(..., help="Deployment file (YAML)."
         # name alone could match another deployment's server, or one started by hand with --name
         wanted, served_by = {}, {}
         manifests = {i.model: _require_container(i.model) for i in dep.instances}
-        for i in deploy.possible_instances(dep, manifests):
-            m = _require_container(i.model)
+        for i, m in _possible_servers(dep, manifests):
             assert m.container is not None
             profile = m.container.resolve_profile(i.profile)
             wanted[container.container_name(m, profile, i.name)] = i.name
