@@ -143,6 +143,14 @@ def test_bad_member_lists_are_refused(runtime, match):
         CohostLauncher().members(runtime)
 
 
+@pytest.mark.parametrize("key", ["port_offset", "kv_tokens"])
+def test_a_member_number_that_is_not_a_number_is_named(key):
+    """Not a raw ValueError from int(): the manifest error says which member and field."""
+    runtime = {"members": [{"name": "a", "kind": "vllm", "model": "m", key: "one"}]}
+    with pytest.raises(LauncherError, match=f"member a: {key} must be a whole number, got 'one'"):
+        CohostLauncher().members(runtime)
+
+
 def test_a_mixed_group_with_its_apps_last_is_accepted():
     runtime = {"members": [{"name": "a", "kind": "vllm", "model": "m"},
                            {"name": "b", "kind": "app", "app": "x:y", "port_offset": 1}]}
@@ -154,6 +162,21 @@ def test_the_free_port_walk_finds_a_whole_range(monkeypatch):
     monkeypatch.setattr(container, "port_is_free", lambda p: p not in busy)
     assert container.pick_free_port(20000, span=3) == 20002
     assert container.pick_free_port(20000) == 20000
+
+
+def test_the_port_walk_error_names_the_range_it_checked(monkeypatch):
+    monkeypatch.setattr(container, "port_is_free", lambda p: False)
+    with pytest.raises(container.ContainerError, match=r"no run of 4 free ports found in 20000-20102;"):
+        container.pick_free_port(20000, span=4)
+    with pytest.raises(container.ContainerError, match=r"no free port found in 20000-20099;"):
+        container.pick_free_port(20000)
+
+
+def test_an_explicit_port_checks_every_port_the_group_serves(manifest, monkeypatch):
+    """A busy member port is named before the image and weights, not by docker run."""
+    monkeypatch.setattr(container, "port_is_free", lambda p: p != 21001)
+    with pytest.raises(container_cli.ContainerCliError, match="ports 21000, 21001, 21002, and 21001 is in use"):
+        container_cli.serve_container(manifest, target="org/x", port=21000, no_weights=True)
 
 
 def test_the_port_walk_covers_a_group_whose_member_ports_leave_a_gap(gapped, monkeypatch):

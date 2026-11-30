@@ -1170,6 +1170,15 @@ def _container_app(m: Manifest) -> str:
     return str(app)
 
 
+def _whole_number(member: Dict[str, object], key: str) -> int:
+    value = member.get(key, 0)
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise LauncherError(f"member {member.get('name')}: {key} must be a whole number, "
+                            f"got {value!r}") from None
+
+
 class CohostLauncher:
     """``kind: cohost`` — several models served from ONE process that owns the chips.
 
@@ -1251,7 +1260,9 @@ class CohostLauncher:
         if "app" in kinds and "vllm" in kinds and kinds.index("app") < len(kinds) - 1 - kinds[::-1].index("vllm"):
             raise LauncherError("a mixed group lists its vllm members before its app members (apps capture last)")
         names = [mem["name"] for mem in members]
-        offsets = [int(mem.get("port_offset", 0)) for mem in members]
+        offsets = [_whole_number(mem, "port_offset") for mem in members]
+        for mem in members:
+            _whole_number(mem, "kv_tokens")
         if len(set(names)) != len(names) or len(set(offsets)) != len(offsets) or min(offsets) < 0:
             raise LauncherError("runtime.members need distinct names and distinct port_offset values >= 0")
         return members

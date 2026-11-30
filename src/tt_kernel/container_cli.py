@@ -1121,6 +1121,17 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
         # port the user asked for by name fails (docker's "already allocated") rather
         # than silently moving the endpoint.
         profile = profile.model_copy(update={"port": port})
+        # A group serves on several ports from this one: name a busy member port now, not
+        # as docker's "already allocated" after the image and weights are ready.
+        ports = container.published_ports(manifest, profile)
+        busy = [] if print_only or len(ports) == 1 else [
+            p for p in ports if not container.port_is_free(p)]
+        if busy:
+            raise ContainerCliError(
+                f"--port {port}: this package serves on ports {', '.join(map(str, ports))}, "
+                f"and {', '.join(map(str, busy))} {'is' if len(busy) == 1 else 'are'} in use. "
+                "Pick another --port, or leave it out to find a free run of ports."
+            )
     else:
         # No explicit --port: start at 20000 and walk upward past busy ports — 20000
         # taken → 20001 → 20002 ... — instead of failing. The manifest's own `port`

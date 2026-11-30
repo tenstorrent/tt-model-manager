@@ -1022,12 +1022,13 @@ def pick_free_port(preferred: int, *, attempts: int = 100, span: int = 1) -> int
     The Next.js behavior: 20000 busy → try 20001, 20002, ... rather than failing with
     "port is already allocated" and making the user pick one by hand.
     """
-    for port in range(preferred, min(preferred + attempts, 65536 - span + 1)):
+    last = min(preferred + attempts, 65536 - span + 1) - 1
+    for port in range(preferred, last + 1):
         if all(port_is_free(port + i) for i in range(span)):
             return port
+    what = "free port" if span == 1 else f"run of {span} free ports"
     raise ContainerError(
-        f"no free port found in {preferred}-{min(preferred + attempts, 65536) - 1}; "
-        f"pass one explicitly with --port"
+        f"no {what} found in {preferred}-{last + span - 1}; pass one explicitly with --port"
     )
 
 
