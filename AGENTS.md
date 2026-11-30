@@ -124,11 +124,11 @@ plugin marketplace for TT-Metalium bring-up, review, and debugging work (`tt-mod
 this repo: `tt-model` packages, publishes, and serves already-built models, while that marketplace
 helps an agent bring a model up on TT-Metalium in the first place. This repo's own skills
 (`tt-model-yaml`, `tt-model-package-test`, `tt-model-cohost-package`, `cli-design`, and
-`feature-branch-pr`, under `.claude/skills/` and `.codex/skills/`) are specific to authoring and testing `tt-model` packages
-and to this repo's conventions, and are not published there. Install the marketplace with
-`/plugin marketplace add git@github.com:tenstorrent/skills.git` then `/plugin install
-tt-skills@tenstorrent-skills` (Claude Code) if bring-up work on the model you are packaging would
-benefit from it.
+`feature-branch-pr`, under `.claude/skills/` and `.codex/skills/`) are specific to authoring and
+testing `tt-model` packages and to this repo's conventions, and are not published there. Install
+the marketplace with `/plugin marketplace add git@github.com:tenstorrent/skills.git` then
+`/plugin install tt-skills@tenstorrent-skills` (Claude Code) if bring-up work on the model you
+are packaging would benefit from it.
 
 ## Don't
 - Don't vendor `torch`/`vllm`/`transformers`; they are pip deps.

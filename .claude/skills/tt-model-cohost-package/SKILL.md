@@ -1,6 +1,6 @@
 ---
 name: tt-model-cohost-package
-description: Build, validate and publish a `kind: cohost` container package — several models served from ONE process on the SAME chips, each on its own port, with the tt-cohost runtime (for example two LLMs on all four chips of a QuietBox 2, or speech-to-text + text-to-speech + music on one chip). Covers when chips must be shared, the authored manifest (base image, pinned tt-cohost, members, profiles), the build, the fit check and conformance test, the hardware validation, and publishing. Use for "co-host these models", "put two models on the same chips", "one chip for TTS and STT", "package this group". Do NOT use when the models fit on separate chips — serve them as separate packages (`tt-model serve` each, or `tt-model deploy`).
+description: Build, validate and publish a `kind: cohost` container package — several models served from ONE process on the SAME chips, each on its own port, with the tt-cohost runtime (for example two LLMs on all four chips of a QuietBox 2, or speech-to-text + text-to-speech + music on one chip). Covers when chips must be shared, the authored manifest (base image, pinned tt-cohost, members), the build, the hardware validation, and publishing. One tested group per package. Use for "co-host these models", "put two models on the same chips", "one chip for TTS and STT", "package this group". Do NOT use when the models fit on separate chips — serve them as separate packages (`tt-model serve` each, or `tt-model deploy`).
 ---
 
 # Build a co-host package and prove it
@@ -10,8 +10,8 @@ tt-metal, vLLM and plugin every member can run on). Output: one `kind: cohost` p
 model checked against its own baseline on hardware, and a card that states the measured budgets
 and limits.
 
-The runtime is the separate [tt-cohost](https://github.com/jashansinghTT/tt-cohost) package: read
-its README for the group config, the member contract (what a member must and must not do), the
+The runtime is the separate [tt-cohost](https://github.com/jashansinghTT/tt-cohost) package (the
+links to it here change when the repo moves to the tenstorrent org): read its README for the group config, the member contract (what a member must and must not do), the
 boot phases, the status endpoint, the DRAM and L1 budgets and the failure signatures. tt-model
 only packages and launches the group. References here:
 [reference/manifest.md](reference/manifest.md) (the authored manifest and what `package` builds),
@@ -31,8 +31,11 @@ that every member uses, and the members take turns on the device.
 
 `kind: cohost`, no `source:` block. `runtime.base_image` is the image the members share;
 `runtime.tt_cohost` pins the runtime (`ref` is a branch, a tag or a full sha; `package` resolves it
-to a commit and records it). Members, profiles and `tt_config` are the group. Details and an
-example: [reference/manifest.md](reference/manifest.md).
+to a commit and records it). `members` and `tt_config` are the group. Details and an example:
+[reference/manifest.md](reference/manifest.md).
+
+One group per package: every serve profile serves all the members, and the publisher tests that
+group. GPT-OSS + Llama and GPT-OSS + Qwen are two packages, not two profiles of one.
 
 Put every member's weights in `weights`/`auxiliary_weights` with a pinned `revision`, and load
 tt_transformers members from their snapshot path (`/hf/hub/models--<org>--<name>/snapshots/<rev>`)
@@ -51,26 +54,32 @@ module, every app member's factory and your `verify:` statements, so a member th
 fails the build with its own traceback. Check `docker history` (a few MB on top of the base) and the
 card's provenance rows (base image, tt-cohost commit).
 
-## Step 4 — Fit, then validate
+## Step 4 — Validate on hardware
 
-1. **Fit check.** `python -m tt_cohost.fit --config <group.json>` inside the image boots the group
-   and reports, per member and phase, DRAM and L1 in use, programs compiled after trace capture,
-   and on failure the member, the phase and the error. Fix every failure before going further.
-2. **Validate** with [reference/validation.md](reference/validation.md): solo baselines → group
-   sequential → group interleaved → load → greedy after load → quality subset for any member a fit
-   hook changed → soak → clean stop → package check → clean-host check. **Do not publish on "it
-   booted".**
+Serve the group with `tt-model serve` and follow [reference/validation.md](reference/validation.md):
+solo baselines → group sequential → group interleaved → load (and greedy again after it) → quality
+subset for any member a fit hook changed → soak → clean stop → clean-host check. **Do not publish
+on "it booted".** If the group does not boot, the serve log names the member and the phase, and
+tt-cohost's status endpoint has each member's DRAM and L1 per phase.
+
+When tt-cohost #2 lands, two more tools come before and beside these steps: `python -m
+tt_cohost.fit` (boots the group once and reports whether it fits, per member and phase) and
+`python -m tt_cohost.conformance` (runs the baseline, sequential and interleaved steps for one
+member next to a reference neighbour). Neither is in the tt-cohost commit `package` pins today.
 
 ## Step 5 — Publish
 
-- The manifest needs a `card:` block with `performance` and `limitations`, or a listing is
-  refused. The card says: the models take turns; the measured budgets and the fit hooks' effect;
-  each model's own license (and gated weights, which need an HF token with access); and that
-  serving needs a tt-model with `kind: cohost`.
+- The card generates the member table: each member's port, its API and the `model` value a
+  client sends, then the status port. A follow-up adds each member's KV cap and max length; until
+  it lands, state them in `limitations`.
+- You write the rest in the manifest's `card:` block. `performance` and `limitations` are required,
+  or a listing is refused: the models take turns; the measured throughput and ready time; the
+  measured budgets and the fit hooks' effect; each model's own license (and gated weights, which
+  need an HF token with access); and that serving needs a tt-model with `kind: cohost`.
 - `tt-model push build/<name>` (private), then `--publish` once the clean-host check passed.
 
 ## Report
 
-Per profile: members, tt-cohost commit, base image, ready time (warm and clean host), DRAM per
+Per serve profile: members, tt-cohost commit, base image, ready time (warm and clean host), DRAM per
 chip, L1 held per core, greedy comparisons (sequential, interleaved, after load), throughput alone
 and all busy, programs compiled after capture, eval deltas, soak result. Say what was not run.
