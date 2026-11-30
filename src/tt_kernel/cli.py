@@ -1716,7 +1716,7 @@ def _pulled_packages() -> List[_Pulled]:
     is the (default profile's) ``tool_parser``.
     """
     from . import container_cli
-    from .launchers import LauncherError, launcher_for
+    from .launchers import LauncherError, default_pipeline_tag
 
     pulled = []
     for e in localdb.all_entries():
@@ -1728,7 +1728,7 @@ def _pulled_packages() -> List[_Pulled]:
             spec = m.container
             kind = spec.kind
             try:
-                task = launcher_for(kind).DEFAULT_PIPELINE_TAG
+                task = default_pipeline_tag(kind, spec.runtime)
             except LauncherError:
                 task = None
             task = (spec.card.pipeline_tag if spec.card else None) or task
@@ -2746,7 +2746,8 @@ def _deploy_plan(file: str):
             raise _err("could not tell which chips are in use (docker ps/inspect failed); refusing to plan")
         placements = deploy.plan(dep, manifests, inventory=inventory, claimed=claimed,
                                  boards=container.chip_boards(), port_free=container.port_is_free,
-                                 free_hugepages=container.free_hugepages_1g())
+                                 free_hugepages=container.free_hugepages_1g(),
+                                 ports_needed=container.port_span)
     except (deploy.DeployError, container.ContainerError) as e:
         raise _err(str(e))
     return dep, placements
