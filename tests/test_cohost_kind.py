@@ -189,6 +189,27 @@ def test_the_port_walk_covers_a_group_whose_member_ports_leave_a_gap(gapped, mon
     assert container.pick_free_port(20000, span=container.port_span(gapped, profile)) == 20004
 
 
+def test_deploy_reserves_a_cohost_instance_whole_port_range(gapped, tmp_path, monkeypatch):
+    """Members at base and base+2 and the status port at base+3: the next instance starts at base+4."""
+    from tt_kernel import cli
+
+    small = gapped.model_copy(deep=True)
+    small.container.serve_profiles = [small.container.serve_profiles[0].model_copy(
+        update={"name": "one", "hardware": "p150", "mesh_device": "P150", "port": None})]
+    small.container.default_profile = "one"
+    (tmp_path / "d.yaml").write_text("instances:\n  - {name: group, model: org/group}\n"
+                                     "  - {name: next, model: org/next}\n")
+    monkeypatch.setattr(cli, "_require_container", lambda model: gapped if model == "org/group" else small)
+    monkeypatch.setattr(container, "all_device_ids", lambda: [0, 1, 2, 3, 4])
+    monkeypatch.setattr(container, "_claimed_devices", lambda inventory: set())
+    monkeypatch.setattr(container, "chip_boards", lambda: {0: "A", 1: "A", 2: "B", 3: "B", 4: "C"})
+    monkeypatch.setattr(container, "port_is_free", lambda port: True)
+    monkeypatch.setattr(container, "free_hugepages_1g", lambda: 16)
+    _, plan = cli._deploy_plan(str(tmp_path / "d.yaml"))
+    group, nxt = plan
+    assert group.port == 20000 and nxt.port == 20004
+
+
 # Lines from real boots on one Blackhole chip / four: an app-only group (Whisper + S2 Pro +
 # Music 3) and a vLLM group (GPT-OSS-20B + Llama-3.1-8B), as tt-cohost and tt-metal log them.
 APP_BOOT = [
