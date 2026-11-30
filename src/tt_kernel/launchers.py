@@ -1202,9 +1202,16 @@ class CohostLauncher:
     LOCK_EXCLUDES: Tuple[str, ...] = ()
     READY_LINE = "cohost: all members ready"
     LAUNCH_MODULE = "tt_cohost.launch"
-    SERVER_DESC = "one OpenAI-compatible vLLM server per member"
-    OPENAI_COMPATIBLE = True
+    SERVER_DESC = "one server per member"
+    # Per group, not per kind: an app-only group (speech) serves no OpenAI API. These are the
+    # kind's fallbacks; openai_compatible() and default_pipeline_tag() read the members.
+    OPENAI_COMPATIBLE = False
     DEFAULT_PIPELINE_TAG: Optional[str] = "text-generation"
+
+    def serves_openai(self, runtime: Dict[str, object]) -> bool:
+        """Whether the group has a vLLM member, i.e. an OpenAI server on one of its ports."""
+        return any(mem.get("kind") == "vllm" for mem in runtime.get("members") or []
+                   if isinstance(mem, dict))
 
     def validate(self, m) -> None:
         from .container_manifest import ContainerManifestError, ExtraCode, GitSource
@@ -1300,6 +1307,20 @@ class CohostLauncher:
         ports = sorted(self._ports(m, profile).values())
         return ports + [ports[-1] + 1]
 
+    def card_members(self, runtime: Dict[str, object]) -> List[Tuple[str, str, int, Optional[str]]]:
+        """Each member's name, kind and port offset, and the ``model`` a client sends to a
+        vLLM member (its ``--served-model-name`` if its args set one)."""
+        rows = []
+        for mem in self.members(runtime):
+            args = [str(a) for a in mem.get("args") or []]
+            served = next((a.split("=", 1)[1] for a in args if a.startswith("--served-model-name=")),
+                          None)
+            if "--served-model-name" in args[:-1]:
+                served = args[args.index("--served-model-name") + 1]
+            model = (served or str(mem["model"])) if mem["kind"] == "vllm" else None
+            rows.append((str(mem["name"]), str(mem["kind"]), int(mem.get("port_offset", 0)), model))
+        return rows
+
     def card_rows(self, m: Manifest, profile: ServeProfile) -> List[Tuple[str, ...]]:
         """The ready card: every member's endpoint and kind, then the host's status endpoint."""
         assert m.container is not None
@@ -1368,3 +1389,18 @@ def launcher_for(kind: str):
         raise LauncherError(
             f"unsupported kind {kind!r}; supported: " + ", ".join(sorted(KINDS))
         ) from None
+
+
+def openai_compatible(kind: str, runtime: Dict[str, object]) -> bool:
+    """Whether a package serves the OpenAI API: the kind's fact, or for a co-host group
+    whether it has a vLLM member."""
+    launcher = launcher_for(kind)
+    per_group = getattr(launcher, "serves_openai", None)
+    return per_group(runtime) if per_group else launcher.OPENAI_COMPATIBLE
+
+
+def default_pipeline_tag(kind: str, runtime: Dict[str, object]) -> Optional[str]:
+    """The Hub task a package serves when its author states none; none for an app-only group."""
+    launcher = launcher_for(kind)
+    per_group = getattr(launcher, "serves_openai", None)
+    return None if per_group and not per_group(runtime) else launcher.DEFAULT_PIPELINE_TAG

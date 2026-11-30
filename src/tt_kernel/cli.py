@@ -1716,7 +1716,7 @@ def _pulled_packages() -> List[_Pulled]:
     is the (default profile's) ``tool_parser``.
     """
     from . import container_cli
-    from .launchers import LauncherError, launcher_for
+    from .launchers import LauncherError, default_pipeline_tag
 
     pulled = []
     for e in localdb.all_entries():
@@ -1728,7 +1728,7 @@ def _pulled_packages() -> List[_Pulled]:
             spec = m.container
             kind = spec.kind
             try:
-                task = launcher_for(kind).DEFAULT_PIPELINE_TAG
+                task = default_pipeline_tag(kind, spec.runtime)
             except LauncherError:
                 task = None
             task = (spec.card.pipeline_tag if spec.card else None) or task

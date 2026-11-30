@@ -444,3 +444,37 @@ def test_a_short_tt_cohost_sha_is_refused_before_the_build(tmp_path, monkeypatch
     path = _authored(tmp_path, tt_cohost={"repo": "https://github.com/example/tt-cohost", "ref": "cd9feea"})
     with pytest.raises(build.BuildError, match="full 40-character commit sha"):
         build.stage(path, tmp_path / "out")
+
+
+def _card(tmp_path, members):
+    return build.render_model_card(load_container_manifest(_authored(tmp_path, members=members)), {})
+
+
+def test_the_card_lists_each_member_with_its_port_and_model(tmp_path):
+    """Not one server on 20000 that every client sends one model name to."""
+    members = MEMBERS[:2] + [dict(APP_MEMBERS[0], port_offset=3)]
+    members[1] = dict(members[1], args=["--served-model-name", "llama"])
+    card = _card(tmp_path, members)
+    quickstart = card[card.index("## Quickstart"):card.index("## Capabilities")]
+    assert "one server per member from port 20000" in quickstart and "the group is ready" in quickstart
+    capabilities = card[card.index("## Capabilities"):card.index("## Expected performance")]
+    rows = [line for line in capabilities.splitlines() if line.startswith("| ")][2:]
+    assert [row.split(" | ")[:2] for row in rows] == [
+        ["| gptoss", "20000"], ["| llama8b", "20001"], ["| whisper", "20003"], ["| status", "20004"]]
+    assert "`openai/gpt-oss-20b`" in rows[0] and "`llama`" in rows[1]
+    assert "the model's own" in rows[2] and "—" in rows[2]
+    assert 'Pass `"model": "openai/gpt-oss-20b"`' not in card
+
+
+@pytest.mark.parametrize("members, openai, task", [
+    (MEMBERS[:2], True, "text-generation"),
+    (APP_MEMBERS, False, None),                                   # the speech group: no /v1 anywhere
+    ([MEMBERS[0], dict(APP_MEMBERS[0], port_offset=1)], True, "text-generation"),
+], ids=["vllm", "apps", "mixed"])
+def test_openai_and_the_task_follow_the_members(tmp_path, members, openai, task):
+    group = _group(tmp_path, members)
+    labels = container.descriptor_labels(group, group.container.resolve_profile(), 21000)
+    assert labels["tt.model.openai_compatible"] == ("true" if openai else "false")
+    front = yaml.safe_load(_card(tmp_path, members).split("---")[1])
+    assert front.get("pipeline_tag") == task
+

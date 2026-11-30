@@ -1241,7 +1241,7 @@ def _card_frontmatter(m: ContainerManifest) -> List[str]:
     """
     import yaml
 
-    from .launchers import launcher_for
+    from .launchers import default_pipeline_tag
 
     # Frontmatter values are emitted verbatim into YAML, so a stray newline becomes a
     # multi-line scalar in a field the Hub validates on commit. The input here is a WIRE
@@ -1264,7 +1264,7 @@ def _card_frontmatter(m: ContainerManifest) -> List[str]:
     # Left unset, the Hub shows no task on the repo, so it never appears in the task
     # filter a consumer browses by. The launcher knows its own default (text generation
     # for a vLLM server, nothing for a dit server); the author can always override.
-    pipeline = _flat(card.pipeline_tag if card else None) or launcher_for(m.kind).DEFAULT_PIPELINE_TAG
+    pipeline = _flat(card.pipeline_tag if card else None) or default_pipeline_tag(m.kind, m.runtime)
     if pipeline:
         data["pipeline_tag"] = pipeline
     # Defaulted rather than required: the weights repo IS the upstream model, and stating
@@ -1374,7 +1374,9 @@ def _card_capabilities(m: ContainerManifest) -> List[str]:
 
     launcher = launcher_for(m.kind)
     lines = ["## Capabilities", ""]
-    if launcher.OPENAI_COMPATIBLE:
+    if hasattr(launcher, "card_members"):
+        lines += _card_group_members(launcher.card_members(m.runtime))
+    elif launcher.OPENAI_COMPATIBLE:
         lines += [
             f"The server speaks the OpenAI API at `http://127.0.0.1:{DEFAULT_PORT}/v1` "
             # Not "the port `tt serve` reported": the Quickstart offers a tt-model-only
@@ -1406,6 +1408,25 @@ def _card_capabilities(m: ContainerManifest) -> List[str]:
     # an example payload). Most needed by the kinds whose API only they can document.
     if m.card and (m.card.usage or "").strip():
         lines += [m.card.usage.rstrip(), ""]
+    return lines
+
+
+def _card_group_members(members) -> List[str]:
+    """A co-host group's servers: each member on the serve's port plus its offset."""
+    lines = [
+        f"Each member is its own server. The ports below count from `{DEFAULT_PORT}`; if the "
+        "serve reported another first port, shift them by the same amount.",
+        "",
+        "| member | port | API | `\"model\"` to send |",
+        "| --- | --- | --- | --- |",
+    ]
+    for name, kind, offset, model in members:
+        api = ("OpenAI (`/v1`: chat completions, completions, `/v1/models`)" if kind == "vllm"
+               else "the model's own")
+        lines.append(f"| {_cell(name)} | {DEFAULT_PORT + offset} | {api} | "
+                     + (f"`{_cell(model)}`" if model else "—") + " |")
+    status = DEFAULT_PORT + max(offset for _, _, offset, _ in members) + 1
+    lines += [f"| status | {status} | `GET /`: each member's readiness and memory | — |", ""]
     return lines
 
 
@@ -1541,10 +1562,14 @@ def render_model_card(m: ContainerManifest, built: Dict[str, object]) -> str:
         # DEFAULT_PORT, never the manifest's `port`. Serve deliberately ignores the
         # manifest port as a seed: authors write 8000 there for the bare-`docker run`
         # CMD, which is exactly the port that collides on a shared box.
-        f"{launcher_for(m.kind).SERVER_DESC} on port {DEFAULT_PORT} (or the next free "
-        "port, if that one is busy). The first start compiles kernels for your device, "
-        "which takes several minutes; the server is ready when it logs "
-        f"`{launcher_for(m.kind).READY_LINE}`.",
+        f"{launcher_for(m.kind).SERVER_DESC} "
+        + (f"from port {DEFAULT_PORT} (or the next free run of ports, if one is busy; "
+           "Capabilities lists each member's port)"
+           if hasattr(launcher_for(m.kind), "card_members") else
+           f"on port {DEFAULT_PORT} (or the next free port, if that one is busy)")
+        + ". The first start compiles kernels for your device, which takes several minutes; "
+        + ("the group" if hasattr(launcher_for(m.kind), "card_members") else "the server")
+        + f" is ready when it logs `{launcher_for(m.kind).READY_LINE}`.",
         "",
         # Required by AGENTS.md invariant 1: the card must never need tt-cli.
         f"Without tt-cli: `tt-model serve {m.repo}`.",
