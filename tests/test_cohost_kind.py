@@ -474,17 +474,21 @@ def _card(tmp_path, members):
 
 def test_the_card_lists_each_member_with_its_port_and_model(tmp_path):
     """Not one server on 20000 that every client sends one model name to."""
-    members = MEMBERS[:2] + [dict(APP_MEMBERS[0], port_offset=3)]
+    members = MEMBERS[:2] + [dict(APP_MEMBERS[0], port_offset=3),
+                             {k: v for k, v in APP_MEMBERS[1].items() if k != "model"}]
     members[1] = dict(members[1], args=["--served-model-name", "llama"])
+    members[3]["port_offset"] = 4
     card = _card(tmp_path, members)
     quickstart = card[card.index("## Quickstart"):card.index("## Capabilities")]
     assert "one server per member from port 20000" in quickstart and "the group is ready" in quickstart
     capabilities = card[card.index("## Capabilities"):card.index("## Expected performance")]
     rows = [line for line in capabilities.splitlines() if line.startswith("| ")][2:]
     assert [row.split(" | ")[:2] for row in rows] == [
-        ["| gptoss", "20000"], ["| llama8b", "20001"], ["| whisper", "20003"], ["| status", "20004"]]
+        ["| gptoss", "20000"], ["| llama8b", "20001"], ["| whisper", "20003"], ["| s2pro", "20004"],
+        ["| status", "20005"]]
     assert "`openai/gpt-oss-20b`" in rows[0] and "`llama`" in rows[1]
-    assert "the model's own" in rows[2] and "—" in rows[2]
+    assert "the model's own" in rows[2] and "`openai/whisper-large-v3`" in rows[2]
+    assert rows[3].endswith("| — |")
     assert 'Pass `"model": "openai/gpt-oss-20b"`' not in card
 
 
