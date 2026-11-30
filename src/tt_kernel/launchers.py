@@ -1187,8 +1187,7 @@ class CohostLauncher:
 
     name = "cohost"
     REQUIRED_SERVE_FIELDS = ("hardware", "mesh_device")
-    RUNTIME_KEYS = ("members", "profiles", "tt_config", "base_image", "tt_cohost", "packages",
-                    "code", "lock")
+    RUNTIME_KEYS = ("members", "tt_config", "base_image", "tt_cohost", "packages", "code", "lock")
     MEMBER_KEYS = ("name", "kind", "model", "port_offset", "args", "env", "kv_tokens", "app", "preload")
     BUILDS_FROM_IMAGE = True
     LOCK_EXCLUDES: Tuple[str, ...] = ()
@@ -1202,12 +1201,7 @@ class CohostLauncher:
         from .container_manifest import ContainerManifestError, ExtraCode, GitSource
 
         try:
-            self.members(m.runtime, None)
-            unknown = set(m.runtime.get("profiles") or {}) - set(m.profile_names())
-            if unknown:   # a typo would quietly serve every member under the intended profile
-                raise LauncherError(f"runtime.profiles {sorted(unknown)} name no serve profile")
-            for name in m.runtime.get("profiles") or {}:
-                self.members(m.runtime, name)
+            self.members(m.runtime)
         except LauncherError as e:
             raise ContainerManifestError(str(e)) from None
         if not hasattr(m, "source"):   # a published manifest: the build inputs are history
@@ -1236,8 +1230,8 @@ class CohostLauncher:
         except Exception as e:
             raise ContainerManifestError(f"runtime.code entries need root and paths: {e}") from None
 
-    def members(self, runtime: Dict[str, object], profile: Optional[str]) -> List[Dict[str, object]]:
-        """The members a profile serves, validated: unique names and port offsets."""
+    def members(self, runtime: Dict[str, object]) -> List[Dict[str, object]]:
+        """The group's members, validated: unique names and port offsets. Every profile serves them all."""
         unknown = set(runtime) - set(self.RUNTIME_KEYS)
         if unknown:
             raise LauncherError(f"runtime key(s) {sorted(unknown)} are not valid for kind cohost")
@@ -1260,15 +1254,7 @@ class CohostLauncher:
         offsets = [int(mem.get("port_offset", 0)) for mem in members]
         if len(set(names)) != len(names) or len(set(offsets)) != len(offsets) or min(offsets) < 0:
             raise LauncherError("runtime.members need distinct names and distinct port_offset values >= 0")
-        chosen = (runtime.get("profiles") or {}).get(profile) if profile else None
-        if chosen is None:
-            return members
-        if not chosen:
-            raise LauncherError(f"runtime.profiles.{profile} lists no members")
-        missing = sorted(set(chosen) - set(names))
-        if missing:
-            raise LauncherError(f"runtime.profiles.{profile} names unknown member(s) {missing}")
-        return [mem for mem in members if mem["name"] in chosen]
+        return members
 
     # ---- build: FROM runtime.base_image (build.render_cohost_dockerfile) -----------------
 
@@ -1296,7 +1282,7 @@ class CohostLauncher:
         base = profile.port or DEFAULT_PORT
         assert m.container is not None
         return {mem["name"]: base + int(mem.get("port_offset", 0))
-                for mem in self.members(m.container.runtime, profile.name)}
+                for mem in self.members(m.container.runtime)}
 
     def published_ports(self, m: Manifest, profile: ServeProfile) -> List[int]:
         """Every port the container listens on: one per member, then the status port."""
@@ -1308,7 +1294,7 @@ class CohostLauncher:
         assert m.container is not None
         ports = self._ports(m, profile)
         rows = [(str(mem["name"]), f"http://127.0.0.1:{ports[mem['name']]}", str(mem["kind"]))
-                for mem in self.members(m.container.runtime, profile.name)]
+                for mem in self.members(m.container.runtime)]
         return rows + [("status", f"http://127.0.0.1:{self.published_ports(m, profile)[-1]}")]
 
     def group_config(self, m: Manifest, profile: ServeProfile) -> Dict[str, object]:
@@ -1319,7 +1305,7 @@ class CohostLauncher:
                     "model": mem.get("model", ""), "args": list(mem.get("args") or []),
                     "env": dict(mem.get("env") or {}), "kv_tokens": int(mem.get("kv_tokens", 0)),
                     "app": mem.get("app", ""), "preload": mem.get("preload", "")}
-                   for mem in self.members(m.container.runtime, profile.name)]
+                   for mem in self.members(m.container.runtime)]
         return {"cohost_config_version": 1, "mesh_device": profile.mesh_device, "members": members,
                 "tt_config": dict(m.container.runtime.get("tt_config") or {}),
                 "status_port": self.published_ports(m, profile)[-1]}

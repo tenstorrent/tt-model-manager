@@ -50,20 +50,26 @@ AUTHORED = {
 }
 
 
-@pytest.fixture
-def manifest(tmp_path):
+def _group(tmp_path, members):
     raw = json.loads(_wire(tmp_path).read_text())
     raw["container"]["kind"] = "cohost"
-    raw["container"]["runtime"] = {
-        "members": MEMBERS,
-        "profiles": {"gptoss-llama": ["gptoss", "llama8b"], "gptoss-qwen": ["gptoss", "qwen32b"]},
-        "tt_config": {"fabric_config": "FABRIC_1D_RING"},
-    }
+    raw["container"]["runtime"] = {"members": members, "tt_config": {"fabric_config": "FABRIC_1D_RING"}}
     raw["container"]["serve_profiles"] = [
-        {"name": n, "hardware": "p300x2", "mesh_device": "P150x4", "port": 21000}
-        for n in ("gptoss-llama", "gptoss-qwen", "all")]
-    raw["container"]["default_profile"] = "gptoss-llama"
+        {"name": "p300x2", "hardware": "p300x2", "mesh_device": "P150x4", "port": 21000}]
+    raw["container"]["default_profile"] = "p300x2"
     return Manifest.from_json(json.dumps(raw))
+
+
+@pytest.fixture
+def manifest(tmp_path):
+    """GPT-OSS + Llama at port offsets 0 and 1."""
+    return _group(tmp_path, MEMBERS[:2])
+
+
+@pytest.fixture
+def gapped(tmp_path):
+    """GPT-OSS + Qwen at port offsets 0 and 2: a gap at 1, the status port at 3."""
+    return _group(tmp_path, [MEMBERS[0], MEMBERS[2]])
 
 
 def _authored(tmp_path, **runtime):
@@ -82,18 +88,18 @@ def test_cohost_is_a_registered_kind():
 
 
 def test_the_container_runs_the_tt_cohost_launcher(manifest):
-    profile = manifest.container.resolve_profile("gptoss-llama")
+    profile = manifest.container.resolve_profile()
     assert launcher_for("cohost").serve_argv(manifest, profile) == ["python", "-m", "tt_cohost.launch"]
 
 
 def test_a_profile_serves_its_members_each_on_its_own_port(manifest):
-    profile = manifest.container.resolve_profile("gptoss-llama")
+    profile = manifest.container.resolve_profile()
     assert container.published_ports(manifest, profile) == [21000, 21001, 21002]  # + status
 
 
-def test_the_group_config_reaches_the_runtime_inline(manifest):
-    profile = manifest.container.resolve_profile("gptoss-qwen")
-    env = launcher_for("cohost").serve_env(manifest, profile)
+def test_the_group_config_reaches_the_runtime_inline(gapped):
+    profile = gapped.container.resolve_profile()
+    env = launcher_for("cohost").serve_env(gapped, profile)
     cfg = json.loads(env["TT_COHOST_CONFIG"])
     assert cfg["cohost_config_version"] == 1
     assert [(m["name"], m["port"]) for m in cfg["members"]] == [("gptoss", 21000), ("qwen32b", 21002)]
@@ -104,18 +110,13 @@ def test_the_group_config_reaches_the_runtime_inline(manifest):
 
 
 def test_a_member_preload_hook_reaches_the_runtime(manifest):
-    profile = manifest.container.resolve_profile("gptoss-llama")
+    profile = manifest.container.resolve_profile()
     cfg = json.loads(launcher_for("cohost").serve_env(manifest, profile)["TT_COHOST_CONFIG"])
     assert [m["preload"] for m in cfg["members"]] == ["", "models.cohost_llm.fit:distributed_prefill_norm"]
 
 
-def test_a_profile_not_in_the_map_serves_every_member(manifest):
-    profile = manifest.container.resolve_profile("all")
-    assert len(launcher_for("cohost").members(manifest.container.runtime, profile.name)) == 3
-
-
 def test_compose_run_publishes_every_member_port(manifest, tmp_path):
-    profile = manifest.container.resolve_profile("gptoss-llama")
+    profile = manifest.container.resolve_profile()
     argv = container.compose_run(manifest, profile, ["python", "-m", "tt_cohost.launch"], {},
                                  device_ids=[0, 1, 2, 3], hf_home_dir=tmp_path, cache_dir=tmp_path,
                                  weight_cache_dir=tmp_path, tensor_cache_dir=tmp_path)
@@ -131,21 +132,21 @@ def test_compose_run_publishes_every_member_port(manifest, tmp_path):
                   {"name": "b", "kind": "vllm", "model": "m"}]}, "distinct"),
     ({"members": [{"name": "a", "kind": "vllm", "model": "m", "port_offset": -1}]}, ">= 0"),
     ({"members": [{"name": "a", "kind": "vllm", "model": "m"}], "gpus": 1}, "not valid"),
-    ({"members": [{"name": "a", "kind": "vllm", "model": "m"}], "profiles": {"p": ["zz"]}}, "unknown member"),
-    ({"members": [{"name": "a", "kind": "vllm", "model": "m"}], "profiles": {"p": []}}, "no members"),
+    # one tested group per package: a different set of members is a different package
+    ({"members": [{"name": "a", "kind": "vllm", "model": "m"}], "profiles": {"p": ["a"]}}, "not valid"),
     ({"members": [{"name": "a", "kind": "app"}]}, "needs app"),
     ({"members": [{"name": "b", "kind": "app", "app": "x:y"},
                   {"name": "a", "kind": "vllm", "model": "m", "port_offset": 1}]}, "vllm members before"),
 ])
 def test_bad_member_lists_are_refused(runtime, match):
     with pytest.raises(LauncherError, match=match):
-        CohostLauncher().members(runtime, "p")
+        CohostLauncher().members(runtime)
 
 
 def test_a_mixed_group_with_its_apps_last_is_accepted():
     runtime = {"members": [{"name": "a", "kind": "vllm", "model": "m"},
                            {"name": "b", "kind": "app", "app": "x:y", "port_offset": 1}]}
-    assert [m["name"] for m in CohostLauncher().members(runtime, None)] == ["a", "b"]
+    assert [m["name"] for m in CohostLauncher().members(runtime)] == ["a", "b"]
 
 
 def test_the_free_port_walk_finds_a_whole_range(monkeypatch):
@@ -155,20 +156,13 @@ def test_the_free_port_walk_finds_a_whole_range(monkeypatch):
     assert container.pick_free_port(20000) == 20000
 
 
-def test_the_port_walk_covers_a_profile_whose_member_ports_leave_a_gap(manifest, monkeypatch):
-    """gptoss-qwen publishes members 0 and 2 and the status port 3: four ports from the base, not three."""
-    profile = manifest.container.resolve_profile("gptoss-qwen")
-    assert container.port_span(manifest, profile) == 4
+def test_the_port_walk_covers_a_group_whose_member_ports_leave_a_gap(gapped, monkeypatch):
+    """Members at 0 and 2 and the status port at 3: four ports from the base, not three."""
+    profile = gapped.container.resolve_profile()
+    assert container.port_span(gapped, profile) == 4
     busy = {20003}
     monkeypatch.setattr(container, "port_is_free", lambda p: p not in busy)
-    assert container.pick_free_port(20000, span=container.port_span(manifest, profile)) == 20004
-
-
-def test_a_runtime_profile_that_names_no_serve_profile_is_refused(manifest):
-    """A typo there would serve every member under the profile the author meant."""
-    manifest.container.runtime["profiles"]["gptoss-qwem"] = manifest.container.runtime["profiles"].pop("gptoss-qwen")
-    with pytest.raises(ContainerManifestError, match="name no serve profile"):
-        CohostLauncher().validate(manifest.container)
+    assert container.pick_free_port(20000, span=container.port_span(gapped, profile)) == 20004
 
 
 # Lines from real boots on one Blackhole chip / four: an app-only group (Whisper + S2 Pro +
@@ -215,7 +209,7 @@ def test_the_boot_checklist_names_every_step_and_no_members_progress_bar(lines):
 
 
 def test_the_ready_card_lists_every_member_and_the_status_endpoint(manifest, capsys):
-    profile = manifest.container.resolve_profile("gptoss-llama")
+    profile = manifest.container.resolve_profile()
     rows = CohostLauncher().card_rows(manifest, profile)
     assert rows == [("gptoss", "http://127.0.0.1:21000", "vllm"),
                     ("llama8b", "http://127.0.0.1:21001", "vllm"),
@@ -226,7 +220,7 @@ def test_the_ready_card_lists_every_member_and_the_status_endpoint(manifest, cap
     assert "/v1/models" not in out and "tt-model stop org/x" in out
 
 
-def test_serve_ends_on_the_group_card(manifest, tmp_path, monkeypatch, capsys):
+def test_serve_ends_on_the_group_card(gapped, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / ".cache"))
     for attr, fake in {"preflight": lambda **k: [], "image_present": lambda ref: True,
@@ -241,7 +235,7 @@ def test_serve_ends_on_the_group_card(manifest, tmp_path, monkeypatch, capsys):
         return container.ReadyResult(True, False, APP_BOOT[-3:], 42.0)
 
     monkeypatch.setattr(container, "wait_ready", fake_wait)
-    container_cli.serve_container(manifest, profile_name="gptoss-qwen", target="org/x", port=21000, no_weights=True)
+    container_cli.serve_container(gapped, target="org/x", port=21000, no_weights=True)
     out = capsys.readouterr().out
     assert "Tenstorrent device opened" in out and "members ready" in out and "0/444" not in out
     assert "qwen32b" in out and "http://127.0.0.1:21002" in out and "http://127.0.0.1:21003" in out
