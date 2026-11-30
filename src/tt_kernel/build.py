@@ -759,12 +759,15 @@ def stage_from_image(m: ContainerManifest, launcher, ctx: Path, out: Path) -> St
         "tt_cohost": {"repo": cohost["repo"], "sha": cohost["sha"]},
         "code_sha256": _sha256_tree(ctx / "code"),
     }
-    metal_sha = labels.get("org.tenstorrent.tt-model.tt-metal") or labels.get(
-        "org.opencontainers.image.revision")
-    if metal_sha:
-        built["tt_metal"] = {"sha": metal_sha}
+    # The base image's labels name these commits but not their repos: the card shows them as
+    # the base image's, not as an unpublished local checkout.
+    revision = labels.get("org.opencontainers.image.revision")
+    describe = labels.get("org.tenstorrent.tt-model.tt-metal")
+    if revision or describe:
+        built["tt_metal"] = {"sha": revision or describe, "describe": describe or "",
+                             "in_base_image": True}
     if labels.get("org.tenstorrent.tt-model.plugin"):
-        built["plugin"] = {"sha": labels["org.tenstorrent.tt-model.plugin"]}
+        built["plugin"] = {"sha": labels["org.tenstorrent.tt-model.plugin"], "in_base_image": True}
     return Staged(manifest=m, ctx=ctx, out=out, image=image, built=built,
                   code_tree=staged_code.tree, code_skipped=staged_code.skipped)
 
@@ -1158,6 +1161,12 @@ def _pinned_sha(sha: str, repo: Optional[str], *, public: bool = True,
     else:
         cell = "a local checkout — commit not published"
     return cell + (f" {flags}" if flags else "")
+
+
+def _base_image_cell(sha: str, describe: Optional[str] = None) -> str:
+    """A provenance cell for what the image inherits from ``runtime.base_image``."""
+    named = f" (`{describe}`)" if describe and describe != sha else ""
+    return f"`{sha}`{named}, from the base image"
 
 
 TT_MODEL_MANAGER_URL = "https://github.com/tenstorrent/tt-model-manager"
@@ -1618,12 +1627,15 @@ def render_model_card(m: ContainerManifest, built: Dict[str, object]) -> str:
     # tt-metal: the commit, shown only as a working public link.
     metal_sha = str(tt_metal.get("sha") or "unknown")
     dirty_flag = "*(dirty tree — the image includes uncommitted changes)*"
-    lines.append(
-        "| tt-metal | "
-        + _pinned_sha(metal_sha, tt_metal.get("remote"),
-                      public=tt_metal.get("pushed") is not False,
-                      flags=dirty_flag if tt_metal.get("dirty") else "") + " |"
-    )
+    if tt_metal.get("in_base_image"):
+        lines.append(f"| tt-metal | {_base_image_cell(metal_sha, tt_metal.get('describe'))} |")
+    else:
+        lines.append(
+            "| tt-metal | "
+            + _pinned_sha(metal_sha, tt_metal.get("remote"),
+                          public=tt_metal.get("pushed") is not False,
+                          flags=dirty_flag if tt_metal.get("dirty") else "") + " |"
+        )
 
     # vLLM: a released version, the author's own wheel, or a pinned checkout (the cell's
     # link names the actual source — upstream release or the tenstorrent/vllm fork).
@@ -1646,7 +1658,9 @@ def render_model_card(m: ContainerManifest, built: Dict[str, object]) -> str:
     # The Tenstorrent platform plugin, by its official name — never just "plugin".
     plugin_built = built.get("plugin")
     plugin_rt = m.runtime.get("plugin") or {}
-    if isinstance(plugin_built, dict) and plugin_built.get("sha"):
+    if isinstance(plugin_built, dict) and plugin_built.get("in_base_image"):
+        lines.append(f"| vllm-tt-plugin | {_base_image_cell(str(plugin_built['sha']))} |")
+    elif isinstance(plugin_built, dict) and plugin_built.get("sha"):
         cell = _pinned_sha(
             str(plugin_built["sha"]), plugin_built.get("repo"),
             flags="*(dirty tree — the image includes uncommitted changes)*"

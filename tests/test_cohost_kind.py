@@ -27,6 +27,7 @@ MEMBERS = [
     {"name": "qwen32b", "kind": "vllm", "model": "Qwen/Qwen3-32B", "port_offset": 2},
 ]
 COHOST_SHA = "0123456789abcdef0123456789abcdef01234567"
+METAL_SHA = "ee5703ce" + "0" * 32
 
 # An authored co-host manifest: FROM an existing package image, tt-cohost pinned by ref.
 AUTHORED = {
@@ -314,7 +315,9 @@ def staged(tmp_path, monkeypatch):
     monkeypatch.setattr(build, "resolve_git_ref", lambda repo, ref: COHOST_SHA)
     monkeypatch.setattr(build, "_local_image", lambda ref: {
         "id": "sha256:" + "b" * 64, "user": "1000:1000",
-        "labels": {"org.tenstorrent.tt-model.tt-metal": "ee5703ce" + "0" * 32}})
+        "labels": {"org.opencontainers.image.revision": METAL_SHA,
+                   "org.tenstorrent.tt-model.tt-metal": "v0.66.0-rc4-12-gee5703ce",
+                   "org.tenstorrent.tt-model.plugin": "0.32.0"}})
     path = _authored(tmp_path, code=[{"root": str(code_root), "paths": ["models/cohost_llm"]}])
     return build.stage(path, tmp_path / "out")
 
@@ -415,6 +418,15 @@ def test_the_card_names_the_base_image_and_tt_cohost(staged):
     card = build.render_model_card(staged.manifest, staged.built)
     assert "| base image | `tt-model/gpt-oss-20b:abc123`" in card
     assert f"| tt-cohost | [`{COHOST_SHA[:9]}" in card
+
+
+def test_the_card_gives_the_base_image_commits_instead_of_hiding_them(staged):
+    """The base image's labels have no repo to link, but the sha is still the build's provenance."""
+    card = build.render_model_card(staged.manifest, staged.built)
+    rows = {line.split("|")[1].strip(): line for line in card.splitlines() if line.startswith("| ")}
+    assert f"`{METAL_SHA}` (`v0.66.0-rc4-12-gee5703ce`), from the base image" in rows["tt-metal"]
+    assert "`0.32.0`, from the base image" in rows["vllm-tt-plugin"]
+    assert "commit not published" not in card
 
 
 def test_a_missing_base_image_is_named_before_the_build(tmp_path, monkeypatch):
