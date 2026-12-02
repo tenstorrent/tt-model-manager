@@ -173,6 +173,19 @@ publishing `device_count: 1` with nothing said. Box names (`QB2`, `T3K`, `TG`) b
   `tt-dit-server`, it needs only `hardware` and `mesh_device`; the validated serving
   knobs go in `serve.args`, which merge per profile.
 
+- **`cohost`** — several models served from ONE process that owns the chips, each member
+  on its own port (`serve.port` + the member's `port_offset`). Only one process can open a
+  chip, so models that must share chips have to share a process; the runtime that does
+  this is the separate [tt-cohost](https://github.com/jashansinghTT/tt-cohost) package. Its
+  `runtime:` wants `members` (each: `name`, `kind: vllm|app`, `model`, `port_offset`,
+  optional `args`, `env`, `kv_tokens`, `app`, and `preload`, a `module:function` the host
+  calls before that member's model is built), `base_image` (the package image every member
+  runs in) and `tt_cohost` (`{repo, ref}`, pinned to a sha at package time). Optional:
+  `tt_config` (the device settings the one mesh opens with), `packages` and `code`
+  (`[{root, paths}]`). Every serve profile serves all the members. `tt-model package` builds
+  it FROM `base_image` with no tt-metal build, so this kind takes no `source:` block. See
+  [cohost.md](cohost.md).
+
 ### Example
 
 ```yaml
@@ -381,6 +394,15 @@ run on a build host; a later `serve` starts the container. Around them:
   that only a host reboot restores, and the boot then wedges at the first large host→device
   DMA (`could only pin N of M pages` in dmesg). If a stop reports anything but a clean
   shutdown and the next boot hangs early, reboot the host rather than retrying (issue #107).
+  A reset of only some chips can leave the fabric to the others stale: on a QuietBox 2, a
+  4-chip mesh after a reset of chips 2,3 hung once and failed with `Fabric Router Sync:
+  Timeout` once. So the reset also covers the host's other chips when nothing holds them: no
+  running container claims them, a scan of every process (as root, or through passwordless
+  `sudo -n`) finds none that holds UMD's chip lock for them or is `tt-smi`/`tt-flash`, and
+  their lock in `/dev/shm` has no live holder. A process that only keeps a chip open without
+  the lock (a telemetry daemon) does not count. A chip any check cannot clear is left alone
+  and named, because under rootless Docker another user's chip can look free; before a mesh
+  that spans it, reset every chip once nothing else uses them.
 - `tt-model rm you/my-model` — removes a *pulled* container package, including its HF
   snapshot. `--keep-cache` keeps the JIT/weight caches for a fast re-pull;
   `--include-weights` also deletes the weights from the HF cache (off by default — they

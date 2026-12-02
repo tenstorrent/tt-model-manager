@@ -156,6 +156,9 @@ paths to ship (fused decode per mesh, opt-in speculative decoding), `tt-model-fa
 profile, capacity and release-against-release rules on top of `tt-model-package-test`. The
 copy-paste recipe for this path is [docs/E2E_RECIPE_V5.1.md](docs/E2E_RECIPE_V5.1.md).
 
+For models that must **share chips** (one process per chip), `tt-model-cohost-package` builds and
+validates a `kind: cohost` package on the tt-cohost runtime (see [docs/cohost.md](docs/cohost.md)).
+
 There is one **venv-based authoring path**, also self-contained (a consumer needs only a card
 and firmware):
 

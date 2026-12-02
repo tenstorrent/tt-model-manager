@@ -22,7 +22,7 @@ import shutil
 import stat
 import tempfile
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 from . import MANIFEST_NAME, compat, console, container, hub, localdb, oci
 from .boot_progress import BootTracker, diagnose_boot, summarize
@@ -118,14 +118,19 @@ def package_container(manifest_path: str, *, out_root: Optional[str] = None) -> 
         raise ContainerCliError(str(e)) from None
 
     metal = staged.metal
-    console.note(
-        f"tt-metal {(metal.sha or '?')[:9]}"
-        + (f" ({metal.branch})" if metal.branch else "")
-        + (" (dirty tree — packaged as-is)" if metal.dirty else "")
-        + f" · {metal.mode} source",
-        marker="•",
-    )
-    if metal.mode == "local" and metal.pushed is False:
+    base = staged.built.get("base_image")
+    if metal is None and isinstance(base, dict):
+        cohost = staged.built.get("tt_cohost") or {}
+        console.note(f"FROM {base['ref']} · tt-cohost {str(cohost.get('sha', '?'))[:9]}", marker="•")
+    else:
+        console.note(
+            f"tt-metal {(metal.sha or '?')[:9]}"
+            + (f" ({metal.branch})" if metal.branch else "")
+            + (" (dirty tree — packaged as-is)" if metal.dirty else "")
+            + f" · {metal.mode} source",
+            marker="•",
+        )
+    if metal is not None and metal.mode == "local" and metal.pushed is False:
         # Informational, NOT a warning. The target user is a community developer on a
         # local branch or fork; the image carries the whole tree, so nothing ever has
         # to resolve this sha. Saying "push the branch to make provenance verifiable"
@@ -1053,7 +1058,8 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
                     local_only: bool = False,
                     no_weights: bool = False,
                     detach: bool = False,
-                    device_id: Optional[str] = None) -> None:
+                    device_id: Optional[str] = None,
+                    instance: Optional[str] = None) -> None:
     """Run one serve profile, and (unless ``detach``) watch it boot.
 
     The boot is shown as a checklist of its landmarks -- device opened, weights loaded, KV
@@ -1115,6 +1121,17 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
         # port the user asked for by name fails (docker's "already allocated") rather
         # than silently moving the endpoint.
         profile = profile.model_copy(update={"port": port})
+        # A group serves on several ports from this one: name a busy member port now, not
+        # as docker's "already allocated" after the image and weights are ready.
+        ports = container.published_ports(manifest, profile)
+        busy = [] if print_only or len(ports) == 1 else [
+            p for p in ports if not container.port_is_free(p)]
+        if busy:
+            raise ContainerCliError(
+                f"--port {port}: this package serves on ports {', '.join(map(str, ports))}, "
+                f"and {', '.join(map(str, busy))} {'is' if len(busy) == 1 else 'are'} in use. "
+                "Pick another --port, or leave it out to find a free run of ports."
+            )
     else:
         # No explicit --port: start at 20000 and walk upward past busy ports — 20000
         # taken → 20001 → 20002 ... — instead of failing. The manifest's own `port`
@@ -1123,7 +1140,8 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
         # port that collides on a shared box. Under tt-model the host port is tt-model's
         # call. --print must stay pure and deterministic, so it skips the walk but still
         # prints the 20000 a real run starts from — not the manifest's 8000.
-        chosen = DEFAULT_PORT if print_only else container.pick_free_port(DEFAULT_PORT)
+        span = container.port_span(manifest, profile)
+        chosen = DEFAULT_PORT if print_only else container.pick_free_port(DEFAULT_PORT, span=span)
         if chosen != DEFAULT_PORT:
             console.note(f"port {DEFAULT_PORT} is in use; serving on {chosen} instead",
                          marker="•")
@@ -1135,8 +1153,12 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
             marker="•",
         )
 
-    name = container.container_name(manifest, profile)
+    if instance:
+        container.check_instance_name(instance)
+    name = container.container_name(manifest, profile, instance)
     what = target or manifest.name
+    if instance:
+        what = f"{what} --name {instance}"
     if not print_only:
         # Both checks sit ahead of every expensive step below (the image self-heal can
         # re-pull a multi-GB image; ensure_weights can fetch hundreds of GB). is_running
@@ -1286,7 +1308,8 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
                 container.remove(name, force=True)
             run_argv = container.compose_run(manifest, profile, argv, env, detach=True,
                                              device_ids=ids,
-                                             rootless=container.docker_is_rootless())
+                                             rootless=container.docker_is_rootless(),
+                                             instance=instance)
             try:
                 container.run_checked(run_argv)
             except container.ContainerError:
@@ -1324,7 +1347,9 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
         raise ContainerCliError(summarize(diag, result.tail), diagnosis=diag)
 
     console.milestone(f"{what} ready  {console.fmt_duration(view.elapsed)}")
-    console.console.print(_ready_card(name, endpoint, what))
+    card_rows = getattr(launcher, "card_rows", None)
+    console.console.print(_ready_card(name, endpoint, what,
+                                      card_rows(manifest, profile) if card_rows else None))
 
 
 def _host_summary(reqs) -> Optional[str]:
@@ -1355,11 +1380,14 @@ def _feed(tracker: BootTracker, view):
     return on_line
 
 
-def _ready_card(name: str, endpoint: str, target: str):
-    """The end-of-boot card: where the server is and what to do next."""
+def _ready_card(name: str, endpoint: str, target: str, rows=None):
+    """The end-of-boot card: where the server is and what to do next.
+
+    ``rows`` replaces the one-server rows for a package that serves several (a co-host
+    group: one row per member, then its status endpoint)."""
     return console.ready_panel(
         name,
-        [
+        rows or [
             ("endpoint", endpoint),
             ("models", f"curl {endpoint}/v1/models"),
             # `check` takes a prompt, not a package id: it asks the running server which
@@ -1374,12 +1402,14 @@ def _ready_card(name: str, endpoint: str, target: str):
 # ------------------------------------------------------------------------ stop / logs
 
 
-def _live_containers(manifest: Manifest, profile_name: Optional[str] = None) -> List[str]:
+def _live_containers(manifest: Manifest, profile_name: Optional[str] = None,
+                     instance: Optional[str] = None) -> List[str]:
     """Names of this package's containers that are actually RUNNING, default profile first.
 
     ``container.running()`` lists ``docker ps --all`` — an exited container of another
     profile matched it too, so `logs`/`stop` without --profile could pick a dead container
     over the live default. Only ``is_running`` (the inspect state field) answers "is it up".
+    Named instances (``serve --name``) follow the unnamed ones unless ``instance`` picks one.
     """
     spec = manifest.container
     assert spec is not None
@@ -1388,8 +1418,13 @@ def _live_containers(manifest: Manifest, profile_name: Optional[str] = None) -> 
     else:
         default = spec.resolved_default()
         order = [default] + [n for n in spec.profile_names() if n != default]
-    names = [container.container_name(manifest, spec.resolve_profile(n)) for n in order]
-    return [n for n in names if container.is_running(n)]
+    names = [container.container_name(manifest, spec.resolve_profile(n), instance) for n in order]
+    live = [n for n in names if container.is_running(n)]
+    if instance is None:
+        named = [r for r in container.labelled_containers(model=manifest.name)
+                 if r["instance"] and r["profile"] in order]
+        live += [r["name"] for r in sorted(named, key=lambda r: (order.index(r["profile"]), r["instance"]))]
+    return live
 
 
 # The one-line step detail per StopOutcome.reset (see container.StopOutcome).
@@ -1430,20 +1465,34 @@ _DIRTY_STOP_WARNING = {
 }
 
 
-def _warn_dirty_stop(reset: str) -> None:
+def _warn_dirty_stop(reset: str, left_out: Sequence[int] = (),
+                     also_reset: Sequence[int] = ()) -> None:
     console.note(_DIRTY_STOP_WARNING.get(reset, _DIRTY_STOP_WARNING["failed"]),
                  marker="⚠", style="warning")
+    if also_reset:
+        console.note(
+            f"also reset chip(s) {', '.join(map(str, also_reset))}: nothing holds them, and a "
+            "later mesh across them and these chips could otherwise fail to bring up its fabric",
+            marker="↻")
+    if left_out:
+        console.note(
+            f"chip(s) {', '.join(map(str, left_out))} were not reset with these chips (in use, "
+            "or not provably free). A later mesh that uses both can fail to bring up its "
+            "fabric (a hang at device open, or 'Fabric Router Sync: Timeout'); before such a "
+            "mesh, reset every chip (tt-smi -r) once nothing else uses them",
+            marker="⚠", style="warning")
 
 
-def stop_container(manifest: Manifest, *, profile_name: Optional[str] = None) -> None:
+def stop_container(manifest: Manifest, *, profile_name: Optional[str] = None,
+                   instance: Optional[str] = None) -> None:
     stopped = 0
-    for name in _live_containers(manifest, profile_name):
+    for name in _live_containers(manifest, profile_name, instance):
         stopped += 1
         with console.step(f"stopping {name}") as st:
             outcome = container.stop(name, image=container.image_ref(manifest))
             st.detail(_STOP_DETAIL.get(outcome.reset, "killed — mesh reset"))
         if not outcome.clean:
-            _warn_dirty_stop(outcome.reset)
+            _warn_dirty_stop(outcome.reset, outcome.left_out, outcome.also_reset)
     if not stopped:
         console.note("nothing running", marker="○")
     else:
@@ -1451,10 +1500,11 @@ def stop_container(manifest: Manifest, *, profile_name: Optional[str] = None) ->
 
 
 def logs_container(manifest: Manifest, *, profile_name: Optional[str] = None,
-                   follow: bool = False, target: Optional[str] = None) -> int:
-    for name in _live_containers(manifest, profile_name):
+                   follow: bool = False, target: Optional[str] = None,
+                   instance: Optional[str] = None) -> int:
+    for name in _live_containers(manifest, profile_name, instance):
         return container.logs(name, follow=follow)
-    what = target or manifest.name
+    what = (target or manifest.name) + (f" --name {instance}" if instance else "")
     raise ContainerCliError(
         f"no running container for {manifest.name}. Start it:  tt-model serve {what}"
     )
@@ -1564,8 +1614,9 @@ def remove_container(repo_id: str, manifest: Manifest, *, keep_cache: bool = Fal
 
     # 1. any containers, running or not
     stopped = 0
-    for n in spec.profile_names():
-        cname = container.container_name(manifest, spec.resolve_profile(n))
+    names = {container.container_name(manifest, spec.resolve_profile(n)) for n in spec.profile_names()}
+    names |= {r["name"] for r in container.labelled_containers(model=manifest.name, all_states=True)}
+    for cname in sorted(names):
         if container.container_exists(cname):
             container.remove(cname, force=True)
             stopped += 1
