@@ -1,6 +1,16 @@
 ---
 name: tt-model-cohost-package
-description: Build, validate and publish a `kind: cohost` container package — several models served from ONE process on the SAME chips, each on its own port, with the tt-cohost runtime (for example two LLMs on all four chips of a QuietBox 2, or speech-to-text + text-to-speech + music on one chip). Covers when chips must be shared, the authored manifest (base image, pinned tt-cohost, members), the build, the hardware validation, and publishing. One tested group per package. Use for "co-host these models", "put two models on the same chips", "one chip for TTS and STT", "package this group". Do NOT use when the models fit on separate chips — serve them as separate packages (`tt-model serve` each, or `tt-model deploy`).
+description: >-
+  Build, validate and publish a `kind: cohost` container package — several
+  models served from ONE process on the SAME chips, each on its own port,
+  with the tt-cohost runtime (for example two LLMs on all four chips of a
+  QuietBox 2, or speech-to-text + text-to-speech + music on one chip).
+  Covers when chips must be shared, the authored manifest (base image,
+  pinned tt-cohost, members), the build, the hardware validation, and
+  publishing. One tested group per package. Use for "co-host these models",
+  "put two models on the same chips", "one chip for TTS and STT", "package
+  this group". Do NOT use when the models fit on separate chips — serve them
+  as separate packages (`tt-model serve` each, or `tt-model deploy`).
 ---
 
 # Build a co-host package and prove it
