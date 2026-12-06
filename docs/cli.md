@@ -105,6 +105,8 @@ tt-model package-thin you/mymodel ...               # author + push a v6 thin bu
 tt-model push         build/mymodel                 # push a staged v5.1 container package (repo id from its manifest)
 tt-model publish      you/mymodel                   # list a public bundle in the community catalog
 tt-model unpublish    you/mymodel                   # delist (repo untouched)
+tt-model describe     you/mymodel "380 t/s/u @ 8k"  # one-line blurb shown next to it in `search`
+tt-model describe     you/mymodel --clear           # remove that blurb
 tt-model verify      you/mymodel                   # TT reviewers: copy a listed bundle into Tenstorrent/ as verified
 tt-model unverify    Tenstorrent/MyModel           # withdraw that copy from the catalog (repo kept)
 ```

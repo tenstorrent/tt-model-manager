@@ -2025,9 +2025,19 @@ def search(
     if not results:
         typer.echo("No matching bundles found.")
         return
+    # Only reserve a summary column when at least one row has one, so the plain case keeps
+    # its original single-space layout with no trailing padding.
+    idw = max(len(r["id"]) for r in results)
+    sumw = max((len(r.get("summary") or "") for r in results), default=0)
     for r in results:
         vis = "private" if r.get("private") else "public"
-        typer.echo(f"{r['id']}  [{vis}]  downloads={r.get('downloads')}")
+        if sumw:
+            summary = r.get("summary") or ""
+            typer.echo(
+                f"{r['id']:<{idw}}  {summary:<{sumw}}  [{vis}]  downloads={r.get('downloads')}"
+            )
+        else:
+            typer.echo(f"{r['id']}  [{vis}]  downloads={r.get('downloads')}")
 
 
 def _refuse_a_listing_with_card_gaps(
@@ -2195,6 +2205,38 @@ def unpublish(
     )
     # No verification advisory here: a Tenstorrent copy is its own repo, so delisting the
     # original has no bearing on it. That independence is the point of the design.
+
+
+# --------------------------------------------------------------------- describe
+# A summary shares one terminal line with the model name, so it has to stay short.
+SUMMARY_MAXLEN = 80
+
+
+@app.command(rich_help_panel="Publish models")
+def describe(
+    repo_id: str = typer.Argument(..., help="A pushed bundle as namespace/name."),
+    summary: str = typer.Argument(
+        "", help=f"Short one-line blurb shown next to the model in `search` "
+        f"(<= {SUMMARY_MAXLEN} chars). Omit, or pass --clear, to remove it."
+    ),
+    clear: bool = typer.Option(False, "--clear", help="Remove the summary."),
+) -> None:
+    """Set the short one-line summary shown beside a bundle in `tt-model search`.
+
+    A free-text hint — speed, modality, caveats — to help people pick a model. It lives in the
+    repo's model card metadata, so you can set, change, or clear it any time without re-pushing.
+    """
+    text = "" if clear else " ".join(summary.split())  # one line: collapse whitespace/newlines
+    if len(text) > SUMMARY_MAXLEN:
+        raise _err(
+            f"summary is {len(text)} characters; keep it to {SUMMARY_MAXLEN} or fewer — it "
+            "shares one line with the model name in `search`."
+        )
+    _hub(lambda: hub.set_summary(repo_id, text or None), repo_id, what="Describe")
+    if text:
+        console.milestone(f'set the summary for {repo_id}: "{text}"')
+    else:
+        console.milestone(f"cleared the summary for {repo_id}")
 
 
 # ------------------------------------------------------------------------ verify

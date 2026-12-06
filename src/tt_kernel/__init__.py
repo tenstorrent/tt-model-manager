@@ -26,9 +26,15 @@ TT_ORG = "Tenstorrent"
 # Filename of the compatibility manifest at the root of every bundle.
 MANIFEST_NAME = "tt_kernel_manifest.json"
 
+# Model-card frontmatter key holding a bundle's short one-line summary (the free-text blurb
+# shown next to its name in `search`). Stored on the card, not in the manifest, so it can be
+# set or changed with `tt-model describe` without re-pushing the bundle.
+TT_MODEL_SUMMARY_KEY = "tt_model_summary"
+
 __all__ = [
     "TT_MODEL_TAG",
     "TT_MODEL_CATALOG_TAG",
     "TT_ORG",
     "MANIFEST_NAME",
+    "TT_MODEL_SUMMARY_KEY",
 ]

@@ -17,7 +17,7 @@ from typing import List, Optional
 
 from tqdm import tqdm as _tqdm
 
-from . import MANIFEST_NAME, TT_MODEL_CATALOG_TAG, TT_MODEL_TAG
+from . import MANIFEST_NAME, TT_MODEL_CATALOG_TAG, TT_MODEL_SUMMARY_KEY, TT_MODEL_TAG
 from .manifest import Manifest
 from .packaging import METADATA_DIR, WHEELS_DIR
 
@@ -261,6 +261,40 @@ def set_catalog_listing(repo_id: str, listed: bool) -> None:
     else:  # a card with no frontmatter at all
         card.data = ModelCardData(tags=sorted(tags))
     card.push_to_hub(repo_id, repo_type=_REPO_TYPE)
+
+
+def set_summary(repo_id: str, summary: Optional[str]) -> None:
+    """Set (or clear) the short one-line summary shown next to a bundle in ``search``.
+
+    Written to a single custom frontmatter field, mutated in place for the same reason as the
+    tags above — rebuilding ``card.data`` would drop every other field. A blank/None summary
+    removes the field.
+    """
+    from huggingface_hub import ModelCard, ModelCardData
+
+    text = " ".join((summary or "").split())  # one line: collapse any whitespace/newlines
+    try:
+        card = ModelCard.load(repo_id)
+    except Exception:
+        card = ModelCard("")
+    if not hasattr(card.data, "tags"):  # a card with no frontmatter at all
+        card.data = ModelCardData()
+    if text:
+        setattr(card.data, TT_MODEL_SUMMARY_KEY, text)
+    elif hasattr(card.data, TT_MODEL_SUMMARY_KEY):
+        delattr(card.data, TT_MODEL_SUMMARY_KEY)
+    card.push_to_hub(repo_id, repo_type=_REPO_TYPE)
+
+
+def summary_of_card_data(card_data) -> Optional[str]:
+    """Pull the summary out of a ModelInfo's ``card_data`` (dict or ModelCardData), or None."""
+    if card_data is None:
+        return None
+    data = card_data.to_dict() if hasattr(card_data, "to_dict") else card_data
+    val = data.get(TT_MODEL_SUMMARY_KEY) if isinstance(data, dict) \
+        else getattr(card_data, TT_MODEL_SUMMARY_KEY, None)
+    val = str(val).strip() if val is not None else ""
+    return val or None
 
 
 def is_private(repo_id: str) -> bool:
@@ -554,6 +588,9 @@ def search(
         # pushed a minute ago lands below `limit` and the person who pushed it cannot
         # find it.
         sort="lastModified",
+        # Pull the card metadata so the per-repo summary rides along with this one listing
+        # call rather than a fetch per result.
+        cardData=True,
         limit=limit,
     )
     out: List[dict] = []
@@ -563,6 +600,7 @@ def search(
                 "id": getattr(m, "id", None) or getattr(m, "modelId", None),
                 "private": getattr(m, "private", None),
                 "downloads": getattr(m, "downloads", None),
+                "summary": summary_of_card_data(getattr(m, "card_data", None)),
                 "last_modified": str(getattr(m, "last_modified", "") or ""),
             }
         )
