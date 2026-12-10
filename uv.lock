@@ -560,7 +560,6 @@ wheels = [
 
 [[package]]
 name = "tt-model"
-version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "huggingface-hub" },

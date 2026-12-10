@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tt-model"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Publish and pull self-contained tt-metal model bundles over Hugging Face Hub"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,6 +26,10 @@ test = ["pytest>=7"]
 [project.scripts]
 tt-model = "tt_kernel.cli:main"
 tt-kernel = "tt_kernel.cli:main"  # legacy alias (deprecated)
+
+[tool.setuptools.dynamic]
+# The version lives in src/tt_kernel/__init__.py, which `tt-model --version` also reads.
+version = { attr = "tt_kernel.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
