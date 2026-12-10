@@ -1,0 +1,155 @@
+name: release
+
+# Cut a release by pushing a tag that matches the packaged version, at the head of the
+# release's rc-v<version> branch (see docs/release-branches.md):
+#
+#     # bump __version__ in src/tt_kernel/__init__.py on rc-v0.2.0, then:
+#     git tag v0.2.0 && git push origin v0.2.0
+#
+# Only X.Y.Z (stable) and X.Y.ZbN (beta) are released. A tag on a commit outside main
+# and its own rc branch, or one that disagrees with __version__, fails in the first job,
+# before anything is built or released.
+#
+# Publishing to a package index is not set up yet; where tt-model is published is open
+# in issue #223. Releases are GitHub releases with the sdist and wheel attached.
+#
+# workflow_dispatch builds and tests the same artifacts without releasing anything.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Must differ from the group tests.yml computes when called from here, or the two wait
+# on each other.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build distributions
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          # The floor in pyproject. The wheel is pure Python, so this only decides what
+          # the smoke test runs against.
+          python-version: "3.10"
+
+      - name: Resolve the packaged version
+        id: version
+        run: |
+          python3 -m pip install --quiet packaging
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import pathlib, re
+          from packaging.version import Version
+          source = pathlib.Path("src/tt_kernel/__init__.py").read_text()
+          raw = re.search(r'__version__ = "([^"]+)"', source).group(1)
+          version = Version(raw)
+          # An unnormalised literal (1.0.0-b1) still builds, but the tag, the wheel
+          # filename and `tt-model --version` would then disagree.
+          if str(version) != raw:
+              raise SystemExit(f"__version__ '{raw}' is not normalised; write '{version}' instead")
+          if not re.fullmatch(r"\d+\.\d+\.\d+(b\d+)?", raw):
+              raise SystemExit(f"__version__ '{raw}' must be X.Y.Z or X.Y.ZbN")
+          print(f"version={raw}")
+          print(f"prerelease={str(version.is_prerelease).lower()}")
+          PY
+
+      # Whoever may create a tag can point it at any commit. main and rc-v* branches only
+      # change through reviewed PRs, so this keeps unreviewed code out of a release.
+      - name: Check where the tagged commit lives
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          rc="rc-${GITHUB_REF_NAME}"
+          # The checkout is shallow; fetch the branch histories so ancestry can be walked.
+          git fetch --quiet --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          git fetch --quiet --no-tags origin "+refs/heads/${rc}:refs/remotes/origin/${rc}" 2>/dev/null || true
+          for branch in "${rc}" main; do
+            if git rev-parse --verify --quiet "origin/${branch}" >/dev/null \
+              && git merge-base --is-ancestor "${GITHUB_SHA}" "origin/${branch}"; then
+              echo "tag ${GITHUB_REF_NAME} points at a commit on ${branch}"
+              exit 0
+            fi
+          done
+          echo "::error::tag ${GITHUB_REF_NAME} points at ${GITHUB_SHA}, which is not on ${rc} or main"
+          echo "Tag the head of the release's ${rc} branch (or a commit on main)."
+          echo "Delete the tag, merge the change through a PR, and retag."
+          exit 1
+
+      - name: Check the tag against the packaged version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="${{ steps.version.outputs.version }}"
+          if [ "${tag}" != "${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match __version__ ${version}"
+            echo "Bump __version__ in src/tt_kernel/__init__.py, commit, delete the tag, and retag."
+            exit 1
+          fi
+          echo "tag ${GITHUB_REF_NAME} matches the packaged version"
+
+      - name: Build sdist and wheel
+        run: |
+          python3 -m pip install --quiet build twine
+          python3 -m build
+          python3 -m twine check --strict dist/*
+
+      - name: Smoke-test the wheel in a clean environment
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install --quiet dist/*.whl
+          printed="$(/tmp/smoke/bin/tt-model --version)"
+          expected="${{ steps.version.outputs.version }}"
+          if [ "${printed}" != "${expected}" ]; then
+            echo "::error::installed tt-model printed '${printed}', expected '${expected}'"
+            exit 1
+          fi
+          /tmp/smoke/bin/tt-model --help > /dev/null
+          # The Docker files are package data, not modules, so a packaging slip drops them
+          # from the wheel without breaking any import.
+          /tmp/smoke/bin/python -c "from importlib.resources import files; d = files('tt_kernel') / 'docker'; assert (d / 'Dockerfile').is_file() and (d / 'entrypoint.sh').is_file(); print('package data OK')"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # The offline suite, the same matrix PRs run.
+  test:
+    name: tests
+    needs: [build]
+    uses: ./.github/workflows/tests.yml
+
+  github-release:
+    name: Create GitHub release
+    needs: [build, test]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: dist/*
+          # Betas are flagged so they do not become the repo's "Latest release".
+          prerelease: ${{ needs.build.outputs.prerelease == 'true' }}

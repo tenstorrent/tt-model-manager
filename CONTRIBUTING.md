@@ -83,6 +83,15 @@ python -m pytest
 When project dependencies change, regenerate and verify the committed lockfile with
 `uv lock` and `uv lock --check`.
 
+## Releases
+
+Releases are cut by pushing a tag; `.github/workflows/release.yml` builds, tests, and
+creates the GitHub release. Stable releases are `X.Y.Z` and betas are `X.Y.ZbN`. Both
+ship from a short-lived `rc-v<version>` branch, and the version lives only in
+`src/tt_kernel/__init__.py`. tt-model-manager releases first on each train, before
+tt-cli and tt-studio. See [docs/release-branches.md](docs/release-branches.md) and
+[docs/beta-releases.md](docs/beta-releases.md).
+
 ## Testing
 
 All code changes should include appropriate tests:

@@ -8,6 +8,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # release.yml runs the suite before it creates a release.
+  workflow_call:
 
 # A newer push to the same branch/PR supersedes an in-flight run.
 concurrency:
