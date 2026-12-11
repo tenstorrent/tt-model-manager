@@ -75,3 +75,22 @@ def test_ps_finds_a_running_bundle_server(home):
             [("org/thin", "3", "20007", "bundle")]
     finally:
         proc.kill()
+
+
+def test_ps_lists_a_server_an_older_tt_model_started_beside_a_current_one(home):
+    inst = home / "models" / "org" / "thin"
+    inst.mkdir(parents=True)
+    localdb.record("org/thin", {"repo_id": "org/thin", "self_contained": True,
+                                "install_dir": str(inst), "run_script": str(inst / "run.sh")})
+    procs = [subprocess.Popen(["bash", "-c", f'exec -a "{inst}/venv/bin/python" sleep 60'],
+                              env={"TT_VISIBLE_DEVICES": chip}) for chip in ("2", "3")]
+    try:
+        time.sleep(0.2)
+        (inst / cli.SERVE_PID_FILE).write_text(str(procs[0].pid))
+        (inst / ".serve.4242.pid").write_text(str(procs[1].pid))
+        rows = json.loads(runner.invoke(cli.app, ["ps", "--json"]).output)
+        assert sorted(r["chips"] for r in rows) == ["2", "3"]
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()
