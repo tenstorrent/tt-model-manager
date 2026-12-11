@@ -698,14 +698,14 @@ def test_serve_walks_the_boot_landmarks_and_ends_on_a_ready_card(tmp_path, monke
     assert "kv_cache_utils.py" not in out, "a raw log line reached the terminal"
 
 
-def test_ready_card_suggests_a_curl_that_actually_parses(capsys):
-    """`tt-model curl` takes a prompt, not a package id. The card used to print
-    `tt-model curl org/x "hello"`, which fails with "unexpected argument: hello"
+def test_ready_card_suggests_a_check_that_actually_parses(capsys):
+    """`tt-model check` takes a prompt, not a package id. The card used to print
+    `tt-model check org/x "hello"`, which fails with "unexpected argument: hello"
     the moment a user pastes it."""
     console.console.print(container_cli._ready_card("org/x", "http://127.0.0.1:8000", "org/x"))
     out = capsys.readouterr().out
-    assert 'tt-model curl "hello"' in out
-    assert 'tt-model curl org/x' not in out
+    assert 'tt-model check "hello"' in out
+    assert 'tt-model check org/x' not in out
     assert "tt-model stop org/x" in out  # the target still belongs on stop/logs
 
 
@@ -722,13 +722,9 @@ def _dit_wire(tmp_path: Path) -> Path:
     return path
 
 
-def test_a_non_chat_package_is_not_told_to_run_tt_model_curl(tmp_path, monkeypatch, capsys):
-    """A tt-dit-server has no /v1/chat/completions, and `tt-model curl` only posts one.
-
-    The card used to print `tt-model curl "hello"` for every kind, so the last line of a
-    successful diffusion boot was a command that cannot talk to the server that just came
-    up. Point at the package's own routes instead.
-    """
+def test_a_non_chat_package_is_not_offered_a_chat_prompt(tmp_path, monkeypatch, capsys):
+    """A tt-dit-server has no /v1/chat/completions, so the card must not end on
+    `tt-model check "hello"`. Point at the package's own routes instead."""
     monkeypatch.setattr(container, "running", lambda name=None: [])
     monkeypatch.setattr(container, "run_checked", lambda argv, **kw: None)
     monkeypatch.setattr(container, "ensure_mount_sources", lambda m: None)
@@ -738,13 +734,13 @@ def test_a_non_chat_package_is_not_told_to_run_tt_model_curl(tmp_path, monkeypat
     )
     out = capsys.readouterr().out
     assert "you/my-diffusion-model ready" in out
-    assert "tt-model curl" not in out
+    assert "tt-model check" not in out
     assert "https://huggingface.co/you/my-diffusion-model" in out
     # The rows that are true for every kind stay.
     assert "/v1/models" in out and "/v1/health" in out
 
 
-def test_a_chat_package_still_gets_the_curl_row(tmp_path, monkeypatch, capsys):
+def test_a_chat_package_still_gets_the_check_row(tmp_path, monkeypatch, capsys):
     """The guard for the test above: the vLLM kinds are unchanged."""
     monkeypatch.setattr(container, "running", lambda name=None: [])
     monkeypatch.setattr(container, "run_checked", lambda argv, **kw: None)
@@ -752,7 +748,7 @@ def test_a_chat_package_still_gets_the_curl_row(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(container, "port_is_free", lambda p: True)
     container_cli.serve_container(_manifest(tmp_path), target="org/x")
     out = capsys.readouterr().out
-    assert 'tt-model curl "hello"' in out
+    assert 'tt-model check "hello"' in out
     # No routes row: a chat server's routes are the OpenAI ones, not a card to go read.
     # Scoped to this package -- an unrelated Hub URL (the weights warning) is not the card.
     assert "huggingface.co/org/x" not in out
@@ -775,6 +771,29 @@ def _stub_stop(monkeypatch, reset):
     monkeypatch.setattr(container, "is_running", lambda name: True)
     monkeypatch.setattr(container, "stop",
                         lambda name, image=None: container.StopOutcome(False, reset))
+
+
+def test_a_scoped_reset_warns_that_a_mesh_spanning_the_chips_it_left_out_can_fail(
+        tmp_path, monkeypatch, capsys):
+    """On a QuietBox 2, after a dirty stop reset only chips 2,3, the next 4-chip mesh failed to
+    bring up its fabric (once a hang, once a router-sync timeout) until every chip was reset."""
+    monkeypatch.setattr(container, "is_running", lambda name: True)
+    monkeypatch.setattr(container, "stop",
+                        lambda name, image=None: container.StopOutcome(False, "ran", (0, 1)))
+    container_cli.stop_container(_manifest(tmp_path))
+    out = " ".join(capsys.readouterr().out.split())
+    assert "chip(s) 0, 1 were not reset" in out
+    assert "reset every chip" in out
+
+
+def test_a_widened_reset_names_the_chips_it_also_reset(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(container, "is_running", lambda name: True)
+    monkeypatch.setattr(container, "stop", lambda name, image=None: container.StopOutcome(
+        False, "ran", (1,), (0,)))
+    container_cli.stop_container(_manifest(tmp_path))
+    out = " ".join(capsys.readouterr().out.split())
+    assert "also reset chip(s) 0: nothing holds them" in out
+    assert "chip(s) 1 were not reset" in out
 
 
 def test_a_reset_that_ran_is_reported_without_promising_the_next_boot_is_safe(
