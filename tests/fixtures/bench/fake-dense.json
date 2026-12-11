@@ -1,0 +1,19 @@
+{
+ "schema": "cx-inventory/1",
+ "name": "fake-dense",
+ "subject": "self-test dense model",
+ "engine": "cx fake-server",
+ "chips": 1,
+ "parallel": "single",
+ "dram_gbps_default": 500,
+ "dram_source": "self-test",
+ "weights": [
+  {"group": "all", "format": "bf16", "bytes": 4000000000, "read": "always"}
+ ],
+ "routing": null,
+ "kv": [
+  {"layers": 10, "format": "bf16", "bytes_per_token_per_layer": 4096, "window": null, "read_granularity_tokens": 1}
+ ],
+ "capacity": {"max_context": 16384, "max_users": 8},
+ "published": []
+}
