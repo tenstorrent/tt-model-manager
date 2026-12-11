@@ -212,14 +212,14 @@ def _prune_removed(repo_id: str, folder: Path) -> None:
     )
 
 
-def tag_repo(repo_id: str, tags: List[str]) -> None:
+def tag_repo(repo_id: str, tags: List[str], *, summary: Optional[str] = None) -> None:
     """Best-effort: write a model card with metadata tags so search can filter.
 
     Mutates ``card.data.tags`` in place rather than rebuilding ``card.data`` from scratch
     (the same reasoning ``set_catalog_listing`` below already documents): replacing the whole
     block drops every OTHER frontmatter field — ``license``, ``pipeline_tag``, ``library_name``,
     ``datasets`` — that a hand-authored card set, silently, on every `package`/`package-thin`
-    push.
+    push. Optionally sets ``tt_model_summary`` in the same commit when ``summary`` is given.
     """
     from huggingface_hub import ModelCard, ModelCardData
 
@@ -232,6 +232,9 @@ def tag_repo(repo_id: str, tags: List[str]) -> None:
         card.data.tags = sorted(tags_set)
     else:  # a card with no frontmatter at all
         card.data = ModelCardData(tags=sorted(tags_set))
+    text = normalize_summary(summary)
+    if text:
+        setattr(card.data, TT_MODEL_SUMMARY_KEY, text)
     card.push_to_hub(repo_id, repo_type=_REPO_TYPE)
 
 
@@ -263,19 +266,106 @@ def set_catalog_listing(repo_id: str, listed: bool) -> None:
     card.push_to_hub(repo_id, repo_type=_REPO_TYPE)
 
 
-def set_summary(repo_id: str, summary: Optional[str]) -> None:
+def normalize_summary(summary: Optional[object]) -> Optional[str]:
+    """Collapse whitespace to a single line, or return None when blank or non-scalar."""
+    if summary is None or isinstance(summary, (dict, list)):
+        return None
+    text = " ".join(str(summary).split())
+    return text or None
+
+
+def summary_of_card_data(card_data) -> Optional[str]:
+    """Pull the normalized summary from a ModelInfo's ``card_data`` (dict or ModelCardData)."""
+    if card_data is None:
+        return None
+    data = card_data.to_dict() if hasattr(card_data, "to_dict") else card_data
+    val = data.get(TT_MODEL_SUMMARY_KEY) if isinstance(data, dict) \
+        else getattr(card_data, TT_MODEL_SUMMARY_KEY, None)
+    return normalize_summary(val)
+
+
+_FRONTMATTER_RE = re.compile(
+    r"\A---[ \t]*\r?\n(.*?\r?\n)?---[ \t]*(?:\r?\n|$)", re.DOTALL
+)
+
+
+def summary_of_readme(path: Path) -> Optional[str]:
+    """Read ``tt_model_summary`` from a local README.md's YAML frontmatter, or None."""
+    import yaml
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = _FRONTMATTER_RE.match(text)
+    if not m or not m.group(1):
+        return None
+    try:
+        meta = yaml.safe_load(m.group(1))
+    except yaml.YAMLError:
+        return None
+    return summary_of_card_data(meta) if isinstance(meta, dict) else None
+
+
+def embed_summary_in_readme(path: Path, summary: str) -> None:
+    """Write ``tt_model_summary`` into a local README.md's YAML frontmatter in place."""
+    import yaml
+
+    norm = normalize_summary(summary)
+    if not norm:
+        return
+    raw = path.read_text(encoding="utf-8")
+    meta: dict = {}
+    body = raw
+    m = _FRONTMATTER_RE.match(raw)
+    if m:
+        parsed = yaml.safe_load(m.group(1)) if m.group(1) else {}
+        if isinstance(parsed, dict):
+            meta = dict(parsed)
+            body = raw[m.end():].lstrip("\r\n")
+    meta[TT_MODEL_SUMMARY_KEY] = norm
+    dumped = yaml.safe_dump(meta, sort_keys=False, default_flow_style=False).rstrip()
+    path.write_text(f"---\n{dumped}\n---\n\n{body}" if body else f"---\n{dumped}\n---\n",
+                    encoding="utf-8")
+
+
+def read_summary(repo_id: str) -> Optional[str]:
+    """Read the repo's current summary, or None if unset. Raises on Hub errors."""
+    info = _api().model_info(repo_id)
+    return summary_of_card_data(getattr(info, "card_data", None))
+
+
+def current_summary(repo_id: str) -> Optional[str]:
+    """Best-effort live summary for a repo; returns None on any Hub failure.
+
+    Mirrors :func:`is_listed`: used before a push that overwrites README.md so a summary
+    set via ``describe`` survives re-pushes without ever blocking a push.
+    """
+    try:
+        return read_summary(repo_id)
+    except Exception:  # noqa: BLE001 — advisory only; absent/offline/gated all mean "none"
+        return None
+
+
+def set_summary(repo_id: str, summary: Optional[str]) -> bool:
     """Set (or clear) the short one-line summary shown next to a bundle in ``search``.
 
-    Written to a single custom frontmatter field, mutated in place for the same reason as the
-    tags above — rebuilding ``card.data`` would drop every other field. A blank/None summary
-    removes the field.
+    Written to a single custom frontmatter field, mutated in place so other fields survive.
+    Only a missing README (``EntryNotFoundError``) starts from a blank card; transient read
+    errors raise instead of overwriting an existing README body with an empty one.
+    Returns True if the card was updated, False when clearing an already-absent summary.
     """
     from huggingface_hub import ModelCard, ModelCardData
+    from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
 
-    text = " ".join((summary or "").split())  # one line: collapse any whitespace/newlines
+    text = normalize_summary(summary)
     try:
         card = ModelCard.load(repo_id)
-    except Exception:
+    except LocalEntryNotFoundError:
+        raise
+    except EntryNotFoundError:
+        if not text:
+            return False
         card = ModelCard("")
     if not hasattr(card.data, "tags"):  # a card with no frontmatter at all
         card.data = ModelCardData()
@@ -283,18 +373,10 @@ def set_summary(repo_id: str, summary: Optional[str]) -> None:
         setattr(card.data, TT_MODEL_SUMMARY_KEY, text)
     elif hasattr(card.data, TT_MODEL_SUMMARY_KEY):
         delattr(card.data, TT_MODEL_SUMMARY_KEY)
+    else:
+        return False
     card.push_to_hub(repo_id, repo_type=_REPO_TYPE)
-
-
-def summary_of_card_data(card_data) -> Optional[str]:
-    """Pull the summary out of a ModelInfo's ``card_data`` (dict or ModelCardData), or None."""
-    if card_data is None:
-        return None
-    data = card_data.to_dict() if hasattr(card_data, "to_dict") else card_data
-    val = data.get(TT_MODEL_SUMMARY_KEY) if isinstance(data, dict) \
-        else getattr(card_data, TT_MODEL_SUMMARY_KEY, None)
-    val = str(val).strip() if val is not None else ""
-    return val or None
+    return True
 
 
 def is_private(repo_id: str) -> bool:

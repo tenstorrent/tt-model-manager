@@ -27,9 +27,11 @@ TT_ORG = "Tenstorrent"
 MANIFEST_NAME = "tt_kernel_manifest.json"
 
 # Model-card frontmatter key holding a bundle's short one-line summary (the free-text blurb
-# shown next to its name in `search`). Stored on the card, not in the manifest, so it can be
-# set or changed with `tt-model describe` without re-pushing the bundle.
+# shown next to its name in `search`). Stored on the card so it rides on `list_models` and
+# can be set or changed with `tt-model describe` without re-pushing the bundle.
 TT_MODEL_SUMMARY_KEY = "tt_model_summary"
+# Max length for a bundle summary (it shares one terminal line with the model id in `search`).
+SUMMARY_MAXLEN = 80
 
 __all__ = [
     "TT_MODEL_TAG",
@@ -37,4 +39,5 @@ __all__ = [
     "TT_ORG",
     "MANIFEST_NAME",
     "TT_MODEL_SUMMARY_KEY",
+    "SUMMARY_MAXLEN",
 ]
