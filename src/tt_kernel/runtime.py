@@ -113,7 +113,7 @@ def _is_loopback(base_url: str) -> bool:
         return False
 
 
-def list_models(base_url: str, *, timeout: float = 5.0) -> List[str]:
+def list_models(base_url: str, *, timeout: float = 5.0, api_key: Optional[str] = None) -> List[str]:
     """The model ids an OpenAI-compatible server currently serves (``GET /v1/models``).
 
     This is the authoritative answer to "what is running": it is the id vLLM registered, not
@@ -129,7 +129,9 @@ def list_models(base_url: str, *, timeout: float = 5.0) -> List[str]:
     # urllib honours http_proxy even for localhost unless no_proxy lists it.
     handlers = [urllib.request.ProxyHandler({})] if _is_loopback(base_url) else []
     try:
-        with urllib.request.build_opener(*handlers).open(url, timeout=timeout) as resp:  # noqa: S310
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as resp:  # noqa: S310
             payload = _json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, ValueError):
         return []

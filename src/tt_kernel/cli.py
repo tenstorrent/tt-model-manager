@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -1764,12 +1765,17 @@ def _match_pulled(pulled: List[_Pulled], model_id: str) -> Optional[_Pulled]:
     return next((p for p in pulled if model_id == p.weights or p.name in model_id), None)
 
 
-def _image_path(model_id: str, data: bytes) -> Path:
+def _stamped(model_id: str) -> str:
+    """``<model>-<YYYYmmdd-HHMMSS>``: a name for something made from ``model_id`` now."""
     import re
     from datetime import datetime
 
     name = re.sub(r"[^A-Za-z0-9._-]", "-", model_id.rsplit("/", 1)[-1])
-    return Path(f"{name}-{datetime.now():%Y%m%d-%H%M%S}{probe.image_suffix(data)}")
+    return f"{name}-{datetime.now():%Y%m%d-%H%M%S}"
+
+
+def _image_path(model_id: str, data: bytes) -> Path:
+    return Path(_stamped(model_id) + probe.image_suffix(data))
 
 
 @app.command(name="check", context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
@@ -1925,6 +1931,142 @@ def _instance_base_url(instance: str) -> str:
         raise _err(f"Instance {instance!r} ({rows[0]['name']}) has no port label; "
                    "pass --base-url instead.")
     return f"http://127.0.0.1:{port}"
+
+
+# ---------------------------------------------------------------------------- bench
+def _bench_endpoint(repo_id: Optional[str], url: Optional[str]) -> "tuple[str, Optional[str]]":
+    """``(server root, package id)`` to measure: --url, else the running server of ``repo_id`` (or the only one)."""
+    if url:
+        return url.rstrip("/"), repo_id
+    running = [r for r in _running_servers() if r["url"]]
+    if repo_id:
+        running = [r for r in running if r["repo"] == repo_id]
+        if not running:
+            raise _err(f"Nothing is serving {repo_id}. Start it with `tt-model serve {repo_id}`, "
+                       "or pass --url.")
+    if len(running) > 1:
+        raise _err("Several model servers are running ("
+                   + ", ".join(f"{r['repo']} at {r['url']}" for r in running)
+                   + "); pass --url to pick one" + ("." if repo_id else ", or name the model."))
+    if running:
+        return running[0]["url"], running[0]["repo"]
+    return runtime.DEFAULT_BASE_URL, None
+
+
+def _split(values: Optional[List[str]]) -> List[str]:
+    return [v.strip() for item in values or [] for v in item.split(",") if v.strip()]
+
+
+@app.command(name="bench", rich_help_panel="Run a model")
+def bench_cmd(
+    repo_id: Optional[str] = typer.Argument(None, help="The package or bundle being served "
+                                            "(default: the one running)."),
+    url: Optional[str] = typer.Option(None, "--url", "--base-url", envvar=runtime.ENV_BASE_URL,
+                                      help="Server root (default: the served package's endpoint, "
+                                      f"as `tt-model ps` lists it, else {runtime.DEFAULT_BASE_URL})."),
+    inventory: Optional[Path] = typer.Option(
+        None, "--inventory", exists=True, dir_okay=False, help="The engine's cx-inventory/1 JSON "
+        "(decode floors and capacity): adds efficiency and the gates, and caps the grid. Without one "
+        "the gates are not judged."),
+    isl: Optional[List[str]] = typer.Option(
+        None, "--isl", help="Prompt lengths in tokens, comma-separated or repeated (default: "
+        "128,1k,2k,4k,8k,32k,max within the capacity; 2k is P1's reference)."),
+    users: Optional[List[str]] = typer.Option(None, "--users", help="Concurrent users, "
+                                              "comma-separated or repeated (default: 1,2,4,8)."),
+    repeats: int = typer.Option(3, "--repeats", min=1, help="Repeats per cell (the gates need 3)."),
+    prompts: Optional[List[Path]] = typer.Option(
+        None, "--prompts", exists=True, help="Text to build the prompts from: a file, or a directory "
+        "of .md/.txt/.rst/.py files; repeatable (default: the served bundle's own docs and code, "
+        "then the cx-tools sources tt-model ships)."),
+    thermal: Optional[Path] = typer.Option(
+        None, "--thermal", exists=True, dir_okay=False, help="A 1 Hz thermal log (JSONL) covering the "
+        "run; its name, <job>.thermal.jsonl, is the job id. Without one the gates waive their "
+        "perf-run requirement and the report says it is not a contract result."),
+    out: Optional[Path] = typer.Option(None, "--out", help="Results directory; run again with the "
+                                       "same one to resume (default: bench-<model>-<time>)."),
+    judge: bool = typer.Option(True, "--gates/--no-gates", help="Judge the gates after the sweep."),
+    api_key: Optional[str] = typer.Option(None, "--api-key", envvar=runtime.ENV_API_KEY,
+                                          help="Sent as 'Authorization: Bearer <key>'."),
+    as_json: bool = typer.Option(False, "--json", help="Print the result as JSON."),
+) -> None:
+    """Benchmark the model you are serving: TTFT, TPOT and the consistency gates.
+
+    Runs the cx-tools v1 consistency sweep (vendored): time to first token and time per output
+    token over prompt lengths and users, with a distinct real-text prompt per user sized by the
+    server's own token counter, the users of a cell started together, greedy fixed-length
+    replies, repeats, and canaries at the start and end. With --inventory it adds efficiency
+    against the engine's DRAM roofline and judges P1 (context), P2 (users) and J (jitter).
+    bench runs only the sweep, so the arrivals, co-host and invariance gates are not judged
+    (they show N/A).
+
+    Exit status: 0 finished, with no gate FAIL or INVALID or no gates judged; 1 a gate failed,
+    or an error the message names; 2 a gate was INVALID and none failed (Click also exits 2
+    for a malformed command line); 5 the canary drifted over 2% during the run; 6 request
+    errors; 7 --out could not be resumed (another server, grid, prompt set or inventory, or a
+    start canary over 2% off the first run's).
+    """
+    from . import benchmark, container_cli
+    from .bench import roofline, sweep
+
+    isls, counts = _split(isl), _split(users)
+    try:
+        ok = all(sweep.parse_isl(n, 1 << 20, benchmark.OSL_LONG) > 0 for n in isls) \
+            and all(int(u) > 0 for u in counts)
+    except (ValueError, OverflowError):
+        ok = False
+    if not ok:
+        raise _err(f"--isl takes token counts like 128, 2k or max, and --users counts of 1 or more; "
+                   f"got --isl {','.join(isls)} --users {','.join(counts)}")
+    if inventory:
+        try:
+            roofline.load_inventory(inventory)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise _err(f"--inventory {inventory} is not a cx-inventory/1 file: {exc}")
+
+    base, repo = _bench_endpoint(repo_id, url)
+    served = runtime.list_models(base, api_key=api_key)
+    if not served:
+        raise _err(f"Nothing is serving at {base}. Start it with `tt-model serve <id>`, or pass --url.")
+    pulled = _pulled_packages()
+    package = next((p for p in pulled if p.repo_id == repo), None) if repo else _match_pulled(pulled, served[0])
+    if package and package.caps.task not in (probe.TEXT_GENERATION, probe.IMAGE_TEXT_TO_TEXT):
+        raise _err(f"`tt-model bench` measures streamed chat replies; {package.repo_id} ({package.kind}) "
+                   f"declares {package.caps.task or 'no chat task'}.")
+    entry = localdb.get(package.repo_id) if package else None
+    bundle = None
+    if entry:
+        bundle = _install_root(entry) if entry.get("self_contained") else container_cli.pull_dir(package.repo_id)
+    try:
+        sources, where = benchmark.sources_for(prompts, bundle)
+    except (OSError, ValueError) as exc:
+        raise _err(f"Can't build the prompts: {exc}")
+
+    out = out or Path("bench-" + _stamped(repo or served[0]))
+    # --json keeps stdout for the document; progress goes to stderr.
+    with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
+        console.note(f"benchmarking {served[0]} at {base}; prompts from {where}")
+        console.note(f"results in {out} (run again with --out {out} to resume)", wrap=False)
+        if inventory and judge and not thermal:
+            console.note("no --thermal: the gates will waive the perf-run requirement (not a contract result)")
+        if not as_json:
+            console.activity.start(f"benchmarking {served[0]} (Ctrl-C stops; --out {out} resumes)")
+        try:
+            rep = benchmark.run(base, out, sources=sources, inventory=inventory, isl=isls or None,
+                                users=[int(u) for u in counts] or None,
+                                repeats=repeats, thermal=thermal, api_key=api_key, subject=repo or served[0],
+                                judge=judge, progress=benchmark.say)
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise _err(f"The benchmark against {base} stopped: {exc}")
+        finally:
+            console.activity.stop()
+    if "cells" not in rep:  # resume refused; the sweep said why
+        raise typer.Exit(code=rep["exit"])
+    if as_json:
+        console.raw(json.dumps(benchmark.finite(rep), indent=2, allow_nan=False))
+    else:
+        benchmark.render(rep)
+    if rep["exit"]:
+        raise typer.Exit(code=rep["exit"])
 
 
 # ---------------------------------------------------------------------------- info
