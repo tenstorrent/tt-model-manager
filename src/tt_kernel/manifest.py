@@ -438,6 +438,7 @@ class CardSpec(BaseModel):
     license: Optional[LicenseSpec] = None
     pipeline_tag: Optional[str] = None
     base_model: Optional[List[str]] = None
+    summary: Optional[str] = None
 
 
 class ContainerSpec(BaseModel):

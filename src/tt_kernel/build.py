@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
-from . import MANIFEST_NAME, __version__, compat
+from . import MANIFEST_NAME, TT_MODEL_SUMMARY_KEY, __version__, compat
 from .container_manifest import (
     ContainerManifest,
     ContainerManifestError,
@@ -1271,6 +1271,9 @@ def _card_frontmatter(m: ContainerManifest) -> List[str]:
     # the lineage is what makes this package show up on that model's own Hub page.
     data["base_model"] = [_flat(b) for b in
                           ((card.base_model if card else None) or [m.weights_repo])]
+    summary = _flat(card.summary) if card else None
+    if summary:
+        data[TT_MODEL_SUMMARY_KEY] = summary
     dumped = yaml.safe_dump(data, sort_keys=False, default_flow_style=False).rstrip()
     return ["---", dumped, "---", ""]
 

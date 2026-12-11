@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,12 +20,15 @@ from typing import List, Optional
 
 import click
 import typer
+from rich.cells import cell_len
 from typer.core import TyperGroup
 
 from . import console
 from . import (
     MANIFEST_NAME,
+    SUMMARY_MAXLEN,
     TT_MODEL_CATALOG_TAG,
+    TT_MODEL_SUMMARY_KEY,
     TT_MODEL_TAG,
     TT_ORG,
     __version__,
@@ -176,14 +180,14 @@ def _err(msg: str) -> "typer.Exit":
 
 
 def _fail_card(name: str, diagnosis: dict, *, consequence: Optional[str] = None) -> "typer.Exit":
-    """Render a diagnosis dict as a card and return the Exit to raise.
+    """Render a diagnosis dict as a card on stderr and return the Exit to raise.
 
     Mirrors ``_err``'s contract (print, return an Exit) so call sites read the same, but
     surfaces cause/evidence/consequence/next-steps instead of one red line. The diagnosis
     itself is built by a pure classifier (e.g. ``hub.classify_hub_error``) so the wording
     matrix is testable without a network.
     """
-    console.console.print(
+    console.err_console.print(
         console.failure_card(name, diagnosis, consequence=consequence), style=None
     )
     return typer.Exit(code=1)
@@ -202,7 +206,7 @@ def _hub(op, repo_id: str, *, what: str, consequence: Optional[str] = None,
         return op()
     except typer.Exit:
         raise
-    except BaseException as exc:  # noqa: BLE001 — classified and re-raised as an Exit
+    except Exception as exc:  # noqa: BLE001 — classified and re-raised as an Exit
         if console.is_verbose():
             raise
         diagnosis = (classify or hub.classify_hub_error)(exc, repo_id)
@@ -545,6 +549,10 @@ def package(
     out: Optional[str] = typer.Option(
         None, "--out", help="Stage the running folder here (kept even without a push target)."
     ),
+    summary: Optional[str] = typer.Option(
+        None, "--summary", help=f"Short one-line blurb shown next to the model in `search` "
+        f"(<= {SUMMARY_MAXLEN} chars)."
+    ),
     private: Optional[bool] = typer.Option(
         None, "--private/--public", help="Repo visibility, applied when the repo is CREATED "
         "(default: private); an existing repo is left as-is unless you pass the flag."),
@@ -584,6 +592,9 @@ def package(
         private = False  # --publish implies --public: a listed repo is public by definition
     if repo_id is None and not out:
         raise _err("Nothing to do: pass a target repo_id to push, or --out to stage locally.")
+    summary_text = _validate_summary(summary, flag="--summary")
+    if repo_id is None and summary_text:
+        raise _err("--summary requires a target repo_id (it is written to the Hub card on push).")
 
     metal_dir = Path(from_metal).expanduser()
     if not metal_dir.is_dir():
@@ -703,9 +714,17 @@ def package(
         hub.push_folder(repo_id, upload_from,
                         commit_message=f"tt-model package {manifest.name} (self-contained)")
     try:
-        hub.tag_repo(repo_id, tags)
+        if summary_text:
+            hub.tag_repo(repo_id, tags, summary=summary_text)
+        else:
+            hub.tag_repo(repo_id, tags)
     except Exception as exc:  # tagging is best-effort
         console.note(f"could not write tags: {exc}", marker="!", style="warning")
+        if summary_text:
+            console.note(
+                f"set the summary with: tt-model describe {repo_id} -- {shlex.quote(summary_text)}",
+                marker="→", wrap=False,
+            )
     console.milestone(f"pushed self-contained bundle {repo_id}")
     console.note(f"anyone:  tt-model pull {repo_id} && tt-model serve {repo_id}", marker="→",
                  wrap=False)
@@ -795,6 +814,10 @@ def package_thin(
     provenance: Optional[str] = typer.Option(
         None, "--provenance", help="JSON object staged verbatim as PROVENANCE.json."),
     name: Optional[str] = typer.Option(None, "--name"),
+    summary: Optional[str] = typer.Option(
+        None, "--summary", help=f"Short one-line blurb shown next to the model in `search` "
+        f"(<= {SUMMARY_MAXLEN} chars)."
+    ),
     out: Optional[str] = typer.Option(None, "--out", help="Stage the bundle here (kept even without a push target)."),
     private: Optional[bool] = typer.Option(
         None, "--private/--public", help="Repo visibility, applied when the repo is CREATED "
@@ -831,6 +854,10 @@ def package_thin(
         private = False  # --publish implies --public: a listed repo is public by definition
     if repo_id is None and not out:
         raise _err("Nothing to do: pass a repo_id to push, or --out to stage locally.")
+    summary_text = _validate_summary(summary, flag="--summary")
+    if repo_id is None and summary_text and not readme:
+        raise _err("--summary needs a target repo_id (to write on push) or --readme "
+                   "(to embed into the staged README.md).")
     model_path = Path(model_py).expanduser()
     if not model_path.is_file():
         raise _err(f"--model-py {model_py!r} is not a file.")
@@ -987,6 +1014,19 @@ def package_thin(
     if requirements is None:
         console.note("requirements.txt has TODO pins for TTTv2 + the models wheel (issue #29 M0) — "
                      "edit them once those wheels publish.", marker="!", style="warning")
+    staged_readme = staged / "README.md"
+    local_readme_summary: Optional[str] = None
+    if staged_readme.is_file():
+        try:
+            local_readme_summary = hub.summary_of_readme(staged_readme)
+        except ValueError as exc:
+            raise _err(f"Cannot read {staged_readme}: {exc}")
+    if summary_text and staged_readme.is_file():
+        try:
+            hub.embed_summary_in_readme(staged_readme, summary_text)
+        except ValueError as exc:
+            raise _err(f"Cannot update {staged_readme}: {exc}")
+        local_readme_summary = summary_text
     if repo_id is None:
         console.note("no push target — staged only")
         return
@@ -996,6 +1036,16 @@ def package_thin(
         tags.append(mesh_topology.lower())
     if publish:
         tags.append(TT_MODEL_CATALOG_TAG)
+    # Uploading a local README.md overwrites the remote card; inherit a remotely set summary
+    # INTO the staged README before push_folder so the replacement is atomic and survives retries.
+    prev_summary: Optional[str] = None
+    if not summary_text and staged_readme.is_file() and local_readme_summary is None:
+        prev_summary = _hub(
+            lambda: hub.read_summary_if_exists(repo_id),
+            repo_id, what="Package", consequence="Nothing was uploaded.",
+        )
+        if prev_summary:
+            hub.embed_summary_in_readme(staged_readme, prev_summary)
     _ensure_repo(repo_id, private)  # private by default; never flips an existing repo silently
     try:
         with console.step(f"uploading to {repo_id}"):
@@ -1003,10 +1053,21 @@ def package_thin(
                             commit_message=f"tt-model package-thin {manifest.name} (v6 thin)")
     except hub.ForeignFilesError as e:
         raise _err(str(e))
+    if prev_summary:
+        console.note(f"kept the summary for {repo_id}", marker="•")
+    summary_for_tag = summary_text if not staged_readme.is_file() else None
     try:
-        hub.tag_repo(repo_id, tags)
+        if summary_for_tag:
+            hub.tag_repo(repo_id, tags, summary=summary_for_tag)
+        else:
+            hub.tag_repo(repo_id, tags)
     except Exception as exc:  # tagging is best-effort
         console.note(f"could not write tags: {exc}", marker="!", style="warning")
+        if summary_for_tag:
+            console.note(
+                f"set the summary with: tt-model describe {repo_id} -- {shlex.quote(summary_for_tag)}",
+                marker="→", wrap=False,
+            )
     console.milestone(f"pushed v6 thin bundle {repo_id}")
     console.note(f"anyone:  tt-model pull {repo_id} && tt-model serve {repo_id}", marker="→",
                  wrap=False)
@@ -2003,6 +2064,59 @@ def list_installed() -> None:
 
 
 # -------------------------------------------------------------------------- search
+def _cell_pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - cell_len(text))
+
+
+def _cell_truncate(text: str, max_cells: int) -> str:
+    if cell_len(text) <= max_cells:
+        return text
+    if max_cells <= 1:
+        return "…"[:max_cells]
+    out: List[str] = []
+    used = 0
+    for ch in text:
+        w = cell_len(ch)
+        if used + w > max_cells - 1:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out).rstrip() + "…"
+
+
+def _format_search_rows(results: List[dict], *, max_width: Optional[int] = None) -> List[str]:
+    """Format ``search`` rows with an aligned summary column when any row carries one."""
+    rows = [
+        (
+            hub.sanitize_terminal_text(str(r.get("id") or "")),
+            hub.sanitize_terminal_text(hub.normalize_summary(r.get("summary")) or ""),
+            "[private]" if r.get("private") else "[public]",
+            f"downloads={r.get('downloads')}",
+        )
+        for r in results
+    ]
+    sumw = max((cell_len(summary) for _, summary, _, _ in rows), default=0)
+    if not sumw:
+        return [f"{rid}  {vis}  {dl}" for rid, _, vis, dl in rows]
+    idw = max(cell_len(rid) for rid, _, _, _ in rows)
+    visw = max(cell_len(vis) for _, _, vis, _ in rows)
+    dlw = max(cell_len(dl) for _, _, _, dl in rows)
+    if max_width is not None:
+        # Cap the summary column on narrow TTYs; omit it if not enough cells remain.
+        avail = max_width - (idw + 2 + 2 + visw + 2 + dlw)
+        if avail < 4:
+            return [f"{rid}  {vis}  {dl}" for rid, _, vis, dl in rows]
+        if avail < sumw:
+            sumw = avail
+    out: List[str] = []
+    for rid, summary, vis, dl in rows:
+        summary = _cell_truncate(summary, sumw)
+        out.append(
+            f"{_cell_pad(rid, idw)}  {_cell_pad(summary, sumw)}  {_cell_pad(vis, visw)}  {dl}"
+        )
+    return out
+
+
 @app.command(rich_help_panel="Get models")
 def search(
     query: str = typer.Argument("", help="Free-text query over tt-model cache repos."),
@@ -2018,16 +2132,20 @@ def search(
 ) -> None:
     """Search the Hub for published tt-model bundles."""
     extra_tags = [t.lower() for t in (arch,) if t]
-    results = hub.search(query, limit=limit, catalog_only=catalog, tags=extra_tags)
+    results = _hub(
+        lambda: hub.search(query, limit=limit, catalog_only=catalog, tags=extra_tags),
+        query or "tt-model bundles",
+        what="Search",
+    )
     if as_json:
-        typer.echo(json.dumps(results, indent=2))
+        console.raw(json.dumps(results, indent=2))
         return
     if not results:
-        typer.echo("No matching bundles found.")
+        console.raw("No matching bundles found.")
         return
-    for r in results:
-        vis = "private" if r.get("private") else "public"
-        typer.echo(f"{r['id']}  [{vis}]  downloads={r.get('downloads')}")
+    max_width = shutil.get_terminal_size((120, 24)).columns if console._isatty() else None
+    for line in _format_search_rows(results, max_width=max_width):
+        console.raw(line)
 
 
 def _refuse_a_listing_with_card_gaps(
@@ -2195,6 +2313,65 @@ def unpublish(
     )
     # No verification advisory here: a Tenstorrent copy is its own repo, so delisting the
     # original has no bearing on it. That independence is the point of the design.
+
+
+# --------------------------------------------------------------------- describe
+def _validate_summary(
+    raw: Optional[str], *, flag: str = "summary", clear_hint: str = ""
+) -> Optional[str]:
+    """Collapse a summary to one line, reject control chars, and enforce ``SUMMARY_MAXLEN``."""
+    if raw is None:
+        return None
+    if hub.has_control_chars(raw):
+        raise _err(f"{flag} must not contain control characters.")
+    text = hub.normalize_summary(raw)
+    if not text:
+        suffix = f" {clear_hint}" if clear_hint else ""
+        raise _err(f"{flag} is empty.{suffix}")
+    if len(text) > SUMMARY_MAXLEN:
+        raise _err(
+            f"{flag} is {len(text)} characters; keep it to {SUMMARY_MAXLEN} or fewer — it "
+            "shares one line with the model name in `search`."
+        )
+    return text
+
+
+@app.command(rich_help_panel="Publish models")
+def describe(
+    repo_id: str = typer.Argument(..., help="A pushed bundle as namespace/name."),
+    summary: Optional[str] = typer.Argument(
+        None, help=f"Short one-line blurb shown next to the model in `search` "
+        f"(<= {SUMMARY_MAXLEN} chars). Omit to print the current summary; pass --clear to remove it."
+    ),
+    clear: bool = typer.Option(False, "--clear", help="Remove the summary."),
+) -> None:
+    """View, set, or clear the short one-line summary shown beside a bundle in `tt-model search`.
+
+    A free-text hint — speed, modality, caveats — to help people pick a model. It lives in the
+    repo's model card metadata, so you can read, change, or clear it any time without re-pushing.
+    """
+    _require_repo_id(repo_id, what="Describe")
+    if clear and summary is not None:
+        raise _err("--clear and a summary conflict: pass a summary to set it, "
+                   "or --clear alone to remove it.")
+    if clear:
+        cleared = _hub(lambda: hub.set_summary(repo_id, None), repo_id, what="Describe")
+        if cleared:
+            console.milestone(f"cleared the summary for {repo_id}")
+        else:
+            console.note(f"no summary was set for {repo_id}", marker="○")
+        return
+    if summary is None:
+        current = _hub(lambda: hub.read_summary(repo_id), repo_id, what="Describe")
+        display = hub.sanitize_terminal_text(current) if current else ""
+        if display:
+            console.raw(display)
+        else:
+            console.note(f"no summary set for {repo_id}", marker="○")
+        return
+    text = _validate_summary(summary, clear_hint="Pass --clear to remove it.")
+    _hub(lambda: hub.set_summary(repo_id, text), repo_id, what="Describe")
+    console.milestone(f'set the summary for {repo_id}: "{text}"')
 
 
 # ------------------------------------------------------------------------ verify
@@ -2660,6 +2837,23 @@ def push(
     target = repo or (cmani.container.built or {}).get("repo")
     if not target:
         raise _err(f"{out} records no target repo; pass --repo namespace/name.")
+    staged_readme = out / "README.md"
+    local_summary: Optional[str] = None
+    if staged_readme.is_file():
+        try:
+            local_summary = hub.summary_of_readme(staged_readme)
+        except ValueError as exc:
+            raise _err(f"Cannot read {staged_readme}: {exc}")
+    manifest_summary = (
+        hub.normalize_summary(cmani.container.card.summary)
+        if cmani.container.card else None
+    )
+    if manifest_summary and staged_readme.is_file() and local_summary is None:
+        raise _err(
+            f"{staged_readme} omits {TT_MODEL_SUMMARY_KEY}, but {MANIFEST_NAME} sets "
+            f"card.summary ({manifest_summary!r}). Re-run `tt-model package --container` "
+            "or update README.md before pushing."
+        )
     # Read BEFORE the upload: `push_container` re-uploads the model card `package` rendered
     # from the manifest alone, whose tag set does not include the catalog tag. Without this a
     # plain re-push (a card-only update) would overwrite the frontmatter and silently DELIST a
@@ -2673,11 +2867,28 @@ def push(
         _refuse_a_listing_with_card_gaps(
             cmani.container.card, target, missing_card_is_a_gap=True,
             context="push" if publish else "repush")
+    # Preserve any remotely set summary when the outgoing README.md does not declare one, by
+    # embedding it into README.md BEFORE upload so the replacement is atomic and survives retries.
+    prev_summary = (
+        _hub(
+            lambda: hub.read_summary_if_exists(target),
+            target, what="Push", consequence="Nothing was uploaded.",
+        )
+        if staged_readme.is_file() and local_summary is None
+        else None
+    )
     _ensure_repo(target, private)
+    injected_summary = False
+    if prev_summary and staged_readme.is_file():
+        hub.embed_summary_in_readme(staged_readme, prev_summary)
+        injected_summary = True
     try:
         container_cli.push_container(str(out), cmani, target)
     except container_cli.ContainerCliError as e:
         raise _err(str(e))
+    finally:
+        if injected_summary:
+            hub.remove_summary_from_readme(staged_readme)
 
     # A catalog listing implies a PUBLIC repo — the same invariant the --publish/--private
     # conflict and --publish-forces-public already enforce. So `--private` on an already-listed
@@ -2718,6 +2929,8 @@ def push(
                     f"listed {target} in the community catalog (pointer only; content stays "
                     f"yours) — delist with `tt-model unpublish {target}`"
                 )
+    if prev_summary:
+        console.note(f"kept the summary for {target}", marker="•")
 
 
 def _split_revision(repo_id: str) -> "tuple[str, Optional[str]]":

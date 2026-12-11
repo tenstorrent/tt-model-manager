@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import glob
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
 from tqdm import tqdm as _tqdm
 
-from . import MANIFEST_NAME, TT_MODEL_CATALOG_TAG, TT_MODEL_TAG
+from . import MANIFEST_NAME, TT_MODEL_CATALOG_TAG, TT_MODEL_SUMMARY_KEY, TT_MODEL_TAG
 from .manifest import Manifest
 from .packaging import METADATA_DIR, WHEELS_DIR
 
@@ -212,27 +213,255 @@ def _prune_removed(repo_id: str, folder: Path) -> None:
     )
 
 
-def tag_repo(repo_id: str, tags: List[str]) -> None:
-    """Best-effort: write a model card with metadata tags so search can filter.
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"   # OSC ... BEL / ST
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"            # CSI ...
+    r"|\x9b[0-?]*[ -/]*[@-~]"              # 8-bit CSI ...
+    r"|\x1b[@-Z\\-_]"                      # 2-byte ESC
+)
+_BIDI_CONTROLS = frozenset(
+    "\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
 
-    Mutates ``card.data.tags`` in place rather than rebuilding ``card.data`` from scratch
-    (the same reasoning ``set_catalog_listing`` below already documents): replacing the whole
-    block drops every OTHER frontmatter field — ``license``, ``pipeline_tag``, ``library_name``,
-    ``datasets`` — that a hand-authored card set, silently, on every `package`/`package-thin`
-    push.
+
+def has_control_chars(text: str) -> bool:
+    """True when ``text`` contains non-whitespace control chars (ESC, BEL, NUL, DEL, C1)."""
+    return any(
+        (unicodedata.category(ch) == "Cc" and ch not in ("\t", "\n", "\r"))
+        or ch in _BIDI_CONTROLS
+        for ch in text
+    )
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI escape sequences, terminal controls, and bidi overrides for display."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    chars = [
+        " " if ch in ("\t", "\n", "\r") else ch
+        for ch in cleaned
+        if not ((unicodedata.category(ch) == "Cc" and ch not in ("\t", "\n", "\r"))
+                or ch in _BIDI_CONTROLS)
+    ]
+    return " ".join("".join(chars).split())
+
+
+def normalize_summary(summary: Optional[object]) -> Optional[str]:
+    """Collapse whitespace to a single line, or return None when blank or non-scalar."""
+    if summary is None or isinstance(summary, (dict, list)):
+        return None
+    text = " ".join(str(summary).split())
+    return text or None
+
+
+def summary_of_card_data(card_data) -> Optional[str]:
+    """Pull the normalized summary from a ModelInfo's ``card_data`` without calling ``to_dict``."""
+    if card_data is None:
+        return None
+    if isinstance(card_data, dict):
+        val = card_data.get(TT_MODEL_SUMMARY_KEY)
+    else:
+        val = getattr(card_data, TT_MODEL_SUMMARY_KEY, None)
+        if val is None and hasattr(card_data, "get"):
+            try:
+                val = card_data.get(TT_MODEL_SUMMARY_KEY)
+            except Exception:  # noqa: BLE001
+                val = None
+    return normalize_summary(val)
+
+
+# Matches Hugging Face Hub's card frontmatter rules (leading whitespace/blank lines before
+# `---`, CRLF or LF endings, empty frontmatter, optional UTF-8 BOM).
+_FRONTMATTER_RE = re.compile(
+    r"\A(?P<bom>\ufeff?)[ \t\r\n]*---[ \t]*(?P<nl>\r\n|\r|\n)"
+    r"(?:(?P<yaml>[\s\S]*?)(?:\r\n|\r|\n))??---[ \t]*(?P<after>\r\n|\r|\n|$)"
+)
+
+
+def _split_frontmatter(raw: str) -> tuple[dict, str, str, str, str, bool]:
+    """Split a README into ``(meta, body, nl, after, bom, had_frontmatter)``.
+
+    Raises ``ValueError`` when frontmatter is present but its YAML is malformed or not a
+    mapping, so callers never silently prepend a duplicate ``---`` header.
     """
-    from huggingface_hub import ModelCard, ModelCardData
+    import yaml
 
+    m = _FRONTMATTER_RE.match(raw)
+    if not m:
+        bom = "\ufeff" if raw.startswith("\ufeff") else ""
+        body = raw[len(bom):]
+        nl = "\r\n" if "\r\n" in body else "\n"
+        return {}, body, nl, "", bom, False
+    yaml_text = m.group("yaml")
+    if yaml_text is None or not yaml_text.strip():
+        meta: dict = {}
+    else:
+        try:
+            parsed = yaml.safe_load(yaml_text)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Malformed YAML frontmatter: {exc}") from exc
+        if parsed is None:
+            meta = {}
+        elif isinstance(parsed, dict):
+            meta = dict(parsed)
+        else:
+            raise ValueError("YAML frontmatter must be a mapping.")
+    return meta, raw[m.end():], m.group("nl"), m.group("after"), m.group("bom"), True
+
+
+def _render_frontmatter(
+    meta: dict,
+    body: str,
+    *,
+    nl: str,
+    after: str,
+    bom: str,
+    had_frontmatter: bool,
+) -> str:
+    """Re-serialize frontmatter while keeping ``body``, line endings, and unrelated keys intact."""
+    import yaml
+
+    if not meta:
+        if not had_frontmatter:
+            return f"{bom}{body}"
+        stripped = body.lstrip("\r\n")
+        return f"{bom}{stripped}" if stripped else ""
+    dumped = yaml.safe_dump(
+        meta, sort_keys=False, default_flow_style=False, allow_unicode=True, width=4096
+    ).rstrip("\n")
+    if nl != "\n":
+        dumped = dumped.replace("\n", nl)
+    if had_frontmatter:
+        close_nl = after or nl
+        return f"{bom}---{nl}{dumped}{nl}---{close_nl}{body}"
+    if body:
+        return f"{bom}---{nl}{dumped}{nl}---{nl}{nl}{body}"
+    return f"{bom}---{nl}{dumped}{nl}---{nl}"
+
+
+def summary_of_readme(path: Path) -> Optional[str]:
+    """Read ``tt_model_summary`` from a local README.md's YAML frontmatter, or None."""
     try:
-        card = ModelCard.load(repo_id)
-    except Exception:
-        card = ModelCard("")
-    tags_set = set(getattr(card.data, "tags", None) or []) | set(tags)
-    if hasattr(card.data, "tags"):
-        card.data.tags = sorted(tags_set)
-    else:  # a card with no frontmatter at all
-        card.data = ModelCardData(tags=sorted(tags_set))
-    card.push_to_hub(repo_id, repo_type=_REPO_TYPE)
+        raw = path.read_bytes().decode("utf-8")
+    except OSError:
+        return None
+    meta, *_ = _split_frontmatter(raw)
+    return summary_of_card_data(meta)
+
+
+def embed_summary_in_readme(path: Path, summary: str) -> None:
+    """Write ``tt_model_summary`` into a local README.md's YAML frontmatter in place."""
+    norm = normalize_summary(summary)
+    if not norm:
+        return
+    raw = path.read_bytes().decode("utf-8")
+    meta, body, nl, after, bom, had_fm = _split_frontmatter(raw)
+    meta[TT_MODEL_SUMMARY_KEY] = norm
+    updated = _render_frontmatter(meta, body, nl=nl, after=after, bom=bom, had_frontmatter=had_fm)
+    path.write_bytes(updated.encode("utf-8"))
+
+
+def remove_summary_from_readme(path: Path) -> bool:
+    """Remove ``tt_model_summary`` from a local README.md in place. Returns True if removed."""
+    try:
+        raw = path.read_bytes().decode("utf-8")
+    except OSError:
+        return False
+    meta, body, nl, after, bom, had_fm = _split_frontmatter(raw)
+    if TT_MODEL_SUMMARY_KEY not in meta:
+        return False
+    del meta[TT_MODEL_SUMMARY_KEY]
+    updated = _render_frontmatter(meta, body, nl=nl, after=after, bom=bom, had_frontmatter=had_fm)
+    path.write_bytes(updated.encode("utf-8"))
+    return True
+
+
+def _download_remote_readme(api, repo_id: str, revision: Optional[str]) -> Optional[str]:
+    """Download ``README.md`` explicitly from the Hub (never a local path of the same name).
+
+    Returns raw UTF-8 text, or ``None`` ONLY when the Hub confirms ``README.md`` is absent.
+    ``LocalEntryNotFoundError`` (offline/cache miss) and all other Hub errors raise.
+    """
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
+
+    dl = getattr(api, "hf_hub_download", hf_hub_download)
+    kwargs: dict = {
+        "repo_id": repo_id,
+        "filename": "README.md",
+        "repo_type": _REPO_TYPE,
+        "revision": revision,
+    }
+    if revision is None:
+        kwargs["force_download"] = True
+    try:
+        local = dl(**kwargs)
+    except LocalEntryNotFoundError:
+        raise
+    except EntryNotFoundError:
+        return None
+    return Path(local).read_bytes().decode("utf-8")
+
+
+def _edit_remote_readme(repo_id: str, mutate, *, commit_message: str) -> bool:
+    """Read README.md at live head SHA, mutate frontmatter in place, upload with parent_commit.
+
+    Never touches local files matching ``repo_id``, never round-trips unrelated metadata
+    through ``ModelCardData`` (which can corrupt ``model-index``), never starts a blank card
+    on transient read failures, and retries once on HTTP 412 concurrent-commit conflict.
+    """
+    api = _api()
+    for attempt in range(2):
+        info = api.model_info(repo_id)
+        sha = getattr(info, "sha", None)
+        raw = _download_remote_readme(api, repo_id, sha)
+        meta, body, nl, after, bom, had_fm = _split_frontmatter(raw or "")
+        changed = mutate(meta, raw is None)
+        if not changed:
+            return False
+        updated = _render_frontmatter(
+            meta, body, nl=nl, after=after, bom=bom, had_frontmatter=had_fm
+        )
+        try:
+            api.upload_file(
+                path_or_fileobj=updated.encode("utf-8"),
+                path_in_repo="README.md",
+                repo_id=repo_id,
+                repo_type=_REPO_TYPE,
+                commit_message=commit_message,
+                parent_commit=sha,
+            )
+            return True
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status == 412 and attempt == 0:
+                continue
+            raise
+    return False
+
+
+def _existing_tags(meta: dict) -> set[str]:
+    raw_tags = meta.get("tags")
+    if isinstance(raw_tags, str):
+        return {raw_tags}
+    return {str(t) for t in (raw_tags or [])}
+
+
+def tag_repo(repo_id: str, tags: List[str], *, summary: Optional[str] = None) -> None:
+    """Write metadata tags (and optional summary) to a repo's model card frontmatter.
+
+    Mutates only ``tags`` (and ``tt_model_summary`` when given) in raw YAML frontmatter so
+    unrelated fields — ``license``, ``pipeline_tag``, ``model-index``, etc. — survive intact.
+    Transient read failures raise instead of overwriting an existing README with an empty one.
+    """
+    text = normalize_summary(summary)
+
+    def _mutate(meta: dict, _missing: bool) -> bool:
+        meta["tags"] = sorted(_existing_tags(meta) | set(tags))
+        if text:
+            meta[TT_MODEL_SUMMARY_KEY] = text
+        return True
+
+    _edit_remote_readme(repo_id, _mutate, commit_message="Update model card metadata")
 
 
 def set_catalog_listing(repo_id: str, listed: bool) -> None:
@@ -243,24 +472,67 @@ def set_catalog_listing(repo_id: str, listed: bool) -> None:
     catalog on the next crawl (the repo and its content are untouched — tt-model only
     ever flips a pointer tag; the repo stays under its owner's governance).
     """
-    from huggingface_hub import ModelCard, ModelCardData
+    def _mutate(meta: dict, missing: bool) -> bool:
+        tags = _existing_tags(meta)
+        if listed:
+            tags.add(TT_MODEL_CATALOG_TAG)
+            meta["tags"] = sorted(tags)
+            return True
+        if missing or TT_MODEL_CATALOG_TAG not in tags:
+            return False
+        tags.discard(TT_MODEL_CATALOG_TAG)
+        meta["tags"] = sorted(tags)
+        return True
+
+    _edit_remote_readme(
+        repo_id,
+        _mutate,
+        commit_message="List in community catalog" if listed else "Remove from community catalog",
+    )
+
+
+def read_summary(repo_id: str) -> Optional[str]:
+    """Read the repo's current summary, or None if unset. Raises on Hub errors."""
+    info = _api().model_info(repo_id)
+    return summary_of_card_data(getattr(info, "card_data", None))
+
+
+def read_summary_if_exists(repo_id: str) -> Optional[str]:
+    """Read the repo's live summary, or None only when the repo or summary is absent.
+
+    Raises on transient/network/auth errors so a re-push never mistakes an unreachable Hub
+    for "no summary" and silently erases an existing blurb.
+    """
+    from huggingface_hub.utils import RepositoryNotFoundError
 
     try:
-        card = ModelCard.load(repo_id)
-    except Exception:
-        card = ModelCard("")
-    tags = set(getattr(card.data, "tags", None) or [])
-    if listed:
-        tags.add(TT_MODEL_CATALOG_TAG)
-    else:
-        tags.discard(TT_MODEL_CATALOG_TAG)
-    # Mutate `tags` in place rather than rebuilding card.data: replacing the whole block
-    # would drop every OTHER frontmatter field; we need only update the tags.
-    if hasattr(card.data, "tags"):
-        card.data.tags = sorted(tags)
-    else:  # a card with no frontmatter at all
-        card.data = ModelCardData(tags=sorted(tags))
-    card.push_to_hub(repo_id, repo_type=_REPO_TYPE)
+        return read_summary(repo_id)
+    except RepositoryNotFoundError:
+        return None
+
+
+def set_summary(repo_id: str, summary: Optional[str]) -> bool:
+    """Set (or clear) the short one-line summary shown next to a bundle in ``search``.
+
+    Edits only ``tt_model_summary`` in raw YAML frontmatter at the live head commit SHA.
+    Returns True if the card was updated, False when clearing an already-absent summary.
+    """
+    text = normalize_summary(summary)
+
+    def _mutate(meta: dict, missing: bool) -> bool:
+        if text:
+            meta[TT_MODEL_SUMMARY_KEY] = text
+            return True
+        if missing or TT_MODEL_SUMMARY_KEY not in meta:
+            return False
+        del meta[TT_MODEL_SUMMARY_KEY]
+        return True
+
+    return _edit_remote_readme(
+        repo_id,
+        _mutate,
+        commit_message="Update search summary" if text else "Clear search summary",
+    )
 
 
 def is_private(repo_id: str) -> bool:
@@ -554,6 +826,9 @@ def search(
         # pushed a minute ago lands below `limit` and the person who pushed it cannot
         # find it.
         sort="lastModified",
+        # Pull the card metadata so the per-repo summary rides along with this one listing
+        # call rather than a fetch per result.
+        cardData=True,
         limit=limit,
     )
     out: List[dict] = []
@@ -563,6 +838,7 @@ def search(
                 "id": getattr(m, "id", None) or getattr(m, "modelId", None),
                 "private": getattr(m, "private", None),
                 "downloads": getattr(m, "downloads", None),
+                "summary": summary_of_card_data(getattr(m, "card_data", None)),
                 "last_modified": str(getattr(m, "last_modified", "") or ""),
             }
         )

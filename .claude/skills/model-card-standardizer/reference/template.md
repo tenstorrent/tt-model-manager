@@ -93,6 +93,7 @@ card:
   pipeline_tag: text-generation      # defaults to the runtime's own tag
   base_model:                        # defaults to the weights repo
     - Qwen/Qwen3-32B
+  summary: "32B dense, 21 tok/s/u @ 1 user"  # optional <= 80-char blurb for `tt-model search`
 ```
 
 All values above are illustrations, not real measurements.

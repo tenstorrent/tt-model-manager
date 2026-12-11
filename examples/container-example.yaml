@@ -297,3 +297,7 @@ card:
     # link: https://huggingface.co/fishaudio/s2-pro/blob/main/LICENSE
   pipeline_tag: text-generation       # defaults to text-generation for the vLLM kinds
   base_model: [org/Weights-7B]        # defaults to the weights repo above
+  # Optional one-line blurb (<= 80 chars) written into frontmatter (`tt_model_summary`) and
+  # shown next to the repo name in `tt-model search`. Can also be updated anytime with
+  # `tt-model describe <repo> "<text>"`.
+  summary: "7B dense instruct, 24 tok/s/u @ batch 1"
