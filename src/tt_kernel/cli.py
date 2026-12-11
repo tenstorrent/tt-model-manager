@@ -1314,14 +1314,19 @@ def _refresh_self_contained(
                     fg=typer.colors.YELLOW, err=True)
 
 
-# serve writes the server's PID here (inside the install folder) so `tt-model stop` can find it.
-SERVE_PID_FILE = ".serve.pid"
+# serve records its server's PID in `.serve.<the serve's PID>.pid` in the install folder, for stop and ps.
+SERVE_PID_FILE = ".serve.pid"  # read too: a server an older tt-model started
 
 
 def _install_root(entry: dict) -> Path:
-    """The install folder serve and stop both key the PID file on (run.sh may be nested in it)."""
+    """The install folder serve and stop both key the PID files on (run.sh may be nested in it)."""
     return Path(entry.get("install_dir") or entry.get("bundle_path")
                 or Path(entry.get("run_script") or "").parent)
+
+
+def _serve_pid_files(install: Path) -> List[Path]:
+    """Every server PID file in ``install``, ``SERVE_PID_FILE`` included."""
+    return [p for p in [install / SERVE_PID_FILE] if p.is_file()] + sorted(install.glob(".serve.*.pid"))
 
 
 def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional[List[str]] = None) -> None:
@@ -1342,7 +1347,7 @@ def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional
         subprocess.run(argv, env={**os.environ, "TT_MODEL_PRINT": "1"})
         return
     # run.sh execs the server, so the PID bash writes here is the server's own.
-    pid_file = _install_root(entry) / SERVE_PID_FILE
+    pid_file = _install_root(entry) / f".serve.{os.getpid()}.pid"  # unique among live serves
     argv = ["bash", "-c", 'echo $$ > "$0" && exec "$@"', str(pid_file), *argv]
     try:
         raise typer.Exit(code=subprocess.run(argv).returncode)
@@ -1361,43 +1366,56 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _stop_self_contained(entry: dict) -> None:
-    """SIGTERM the server ``serve`` recorded for this install, SIGKILL after the grace period."""
+    """SIGTERM every server ``serve`` recorded for this install, SIGKILL after the grace period."""
+    import contextlib
     import signal
     import time
 
     install = _install_root(entry)
-    pid_file = install / SERVE_PID_FILE
-    try:
-        pid = int(pid_file.read_text().strip())
-        # Guard against a recycled PID: the server's command line runs from this install.
-        ours = str(install) in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
-    except (OSError, ValueError):
-        ours = False
-    if not ours:
-        pid_file.unlink(missing_ok=True)
+    servers = []
+    for pid_file in _serve_pid_files(install):
+        try:
+            pid = int(pid_file.read_text().strip())
+            # Guard against a recycled PID: the server's command line runs from this install.
+            ours = str(install) in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+        except (OSError, ValueError):
+            ours = False
+        if ours:
+            servers.append((pid_file, pid))
+        else:
+            pid_file.unlink(missing_ok=True)
+    if not servers:
         console.note("nothing running", marker="○")
         return
-    with console.step(f"stopping {entry.get('repo_id')} (pid {pid})") as st:
-        os.kill(pid, signal.SIGTERM)
+    if len(servers) > 1:
+        console.note(f"{len(servers)} servers of {entry.get('repo_id')} are running; stopping "
+                     "all of them", marker="•")
+    pids = [pid for _, pid in servers]
+    with console.step(f"stopping {entry.get('repo_id')} (pid {', '.join(map(str, pids))})") as st:
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError):  # already exited: stopped cleanly
+                os.kill(pid, signal.SIGTERM)
         deadline = time.monotonic() + container.STOP_TIMEOUT_S
-        while _pid_alive(pid) and time.monotonic() < deadline:
+        while any(map(_pid_alive, pids)) and time.monotonic() < deadline:
             time.sleep(0.5)
-        clean = not _pid_alive(pid)
-        if not clean:
-            os.kill(pid, signal.SIGKILL)
-        st.detail("clean" if clean else "killed")
-    pid_file.unlink(missing_ok=True)
-    if not clean:
-        console.note("the server did not exit on SIGTERM and was killed; the chips may need a "
-                     "reset before the next serve", marker="⚠", style="warning")
+        killed = [pid for pid in pids if _pid_alive(pid)]
+        for pid in killed:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        st.detail("killed" if killed else "clean")
+    for pid_file, _ in servers:
+        pid_file.unlink(missing_ok=True)
+    for pid in killed:
+        console.note(f"the server (pid {pid}) did not exit on SIGTERM and was killed; the chips "
+                     "may need a reset before the next serve", marker="⚠", style="warning")
     console.milestone(f"stopped {entry.get('repo_id')}")
 
 
-def _bundle_server(entry: dict) -> Optional[dict]:
-    """The running v5/v6 server ``serve`` recorded for this install, or None."""
+def _bundle_server(entry: dict, pid_file: Path) -> Optional[dict]:
+    """The running v5/v6 server ``pid_file`` records for this install, or None."""
     install = _install_root(entry)
     try:
-        pid = int((install / SERVE_PID_FILE).read_text().strip())
+        pid = int(pid_file.read_text().strip())
         cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
     except (OSError, ValueError):
         return None
@@ -1426,8 +1444,8 @@ def _running_servers() -> List[dict]:
     rows = [{"name": r["name"], "repo": repo_of.get(r["model"], r["model"]), "profile": r["profile"],
              "instance": r["instance"], "chips": r["devices"], "port": r["port"],
              "status": r["status"], "kind": "container"} for r in container.labelled_containers()]
-    rows += [r for r in (_bundle_server(e) for e in localdb.all_entries()
-                         if e.get("self_contained")) if r]
+    rows += [r for r in (_bundle_server(e, f) for e in localdb.all_entries() if e.get("self_contained")
+                         for f in _serve_pid_files(_install_root(e))) if r]
     for r in rows:
         r["url"] = f"http://127.0.0.1:{r['port']}" if r["port"].isdigit() else ""
     return sorted(rows, key=lambda r: (r["repo"], r["profile"], r["instance"]))
@@ -2525,6 +2543,9 @@ def stop(
 
     entry = localdb.get(target)
     if entry and entry.get("self_contained"):
+        if name:
+            console.note(f"--name applies only to container packages; {target} is a v5/v6 bundle, "
+                         "so it was ignored and every server of it is stopped", marker="•")
         _stop_self_contained(entry)
         return
 
