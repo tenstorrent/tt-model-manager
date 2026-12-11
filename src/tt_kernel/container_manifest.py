@@ -328,6 +328,15 @@ class CardSettings(CardSpec):
         card._retired_notes = notes
         return card
 
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _summary_has_no_control_chars(cls, v):
+        from .hub import has_control_chars
+
+        if isinstance(v, str) and has_control_chars(v):
+            raise ValueError("card.summary must not contain control characters.")
+        return v
+
     @field_validator("license", "pipeline_tag", "base_model", "summary", mode="before")
     @classmethod
     def _collapse_authored_whitespace(cls, v):

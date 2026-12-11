@@ -113,42 +113,39 @@ def test_unpublish_delists(monkeypatch):
     assert calls == [("me/public-bundle", False)]
 
 
-def test_set_catalog_listing_adds_and_removes_tag(monkeypatch):
+def test_set_catalog_listing_adds_and_removes_tag(tmp_path, monkeypatch):
     """`set_catalog_listing` unions/removes exactly the catalog tag, preserving others."""
-    pushed = {}
+    import yaml
 
-    class FakeCardData:
-        def __init__(self, tags=None):
-            self.tags = tags or []
+    readme_file = tmp_path / "README.md"
+    uploads = []
 
-    class FakeCard:
-        def __init__(self, tags):
-            self.data = FakeCardData(list(tags))
+    class FakeApi:
+        def model_info(self, repo_id, **kw):
+            return type("Info", (), {"sha": "sha1", "card_data": None})()
 
-        def push_to_hub(self, repo_id, repo_type=None):
-            pushed["tags"] = list(self.data.tags)
+        def hf_hub_download(self, repo_id, filename, **kw):
+            return str(readme_file)
 
-    def fake_load(repo_id):
-        return FakeCard(["tt-model-cache", "blackhole"])
+        def upload_file(self, **kw):
+            uploads.append(kw["path_or_fileobj"].decode("utf-8"))
 
-    import huggingface_hub
-    monkeypatch.setattr(huggingface_hub, "ModelCard",
-                        type("MC", (), {"load": staticmethod(fake_load)}))
-    monkeypatch.setattr(huggingface_hub, "ModelCardData", FakeCardData)
+    monkeypatch.setattr(hub, "_api", lambda: FakeApi())
 
+    readme_file.write_text("---\nlicense: apache-2.0\ntags:\n- tt-model-cache\n- blackhole\n---\n\n# Card\n")
     hub.set_catalog_listing("me/x", listed=True)
-    assert TT_MODEL_CATALOG_TAG in pushed["tags"]
-    assert "blackhole" in pushed["tags"]  # existing tags preserved
+    meta = yaml.safe_load(uploads[-1].split("---")[1])
+    assert TT_MODEL_CATALOG_TAG in meta["tags"]
+    assert "blackhole" in meta["tags"]  # existing tags preserved
+    assert meta["license"] == "apache-2.0"
 
     # Now removal: card already carries the catalog tag.
-    def fake_load_listed(repo_id):
-        return FakeCard(["tt-model-cache", "blackhole", TT_MODEL_CATALOG_TAG])
-
-    monkeypatch.setattr(huggingface_hub, "ModelCard",
-                        type("MC", (), {"load": staticmethod(fake_load_listed)}))
+    readme_file.write_text(uploads[-1])
     hub.set_catalog_listing("me/x", listed=False)
-    assert TT_MODEL_CATALOG_TAG not in pushed["tags"]
-    assert "tt-model-cache" in pushed["tags"]
+    meta2 = yaml.safe_load(uploads[-1].split("---")[1])
+    assert TT_MODEL_CATALOG_TAG not in meta2["tags"]
+    assert "tt-model-cache" in meta2["tags"]
+    assert meta2["license"] == "apache-2.0"
 
 
 # -- the card gate -------------------------------------------------------------------

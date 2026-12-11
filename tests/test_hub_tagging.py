@@ -4,85 +4,91 @@
 """`tag_repo` must not clobber a repo's existing card metadata.
 
 `tag_repo` runs after every `package`/`package-thin` push to add the discovery tags
-(arch/board/kind/`tt-model-cache`). `set_catalog_listing` (tests in test_catalog_publish.py)
-already proves the correct pattern — mutate `card.data.tags` in place — specifically to avoid
-rebuilding `card.data` from scratch, which would drop every other frontmatter field. `tag_repo`
-did not follow that pattern: it replaced `card.data` wholesale with a fresh `ModelCardData(tags=
-...)`, silently dropping `license`, `pipeline_tag`, `library_name`, and `datasets` on every
-push. A repo whose card sets those fields (as `episod/tt-tnt` and `episod/tt-tnt-1024` do) lost
-them on the next `tt-model package`/`package-thin`.
+(arch/board/kind/`tt-model-cache`). It mutates only `tags` (and optional summary) in the
+raw YAML frontmatter so unrelated fields — `license`, `pipeline_tag`, `library_name`,
+`datasets`, `model-index` — survive untouched on every push, and transient read errors
+raise instead of overwriting an existing README with an empty one.
 """
+
+import yaml
+from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
+import pytest
 
 from tt_kernel import hub
 
 
-def test_tag_repo_preserves_other_frontmatter_fields(monkeypatch):
+def _fake_hub(tmp_path, monkeypatch, readme_text, *, sha="abc123", download_exc=None):
+    readme_file = tmp_path / "README.md"
+    if readme_text is not None:
+        readme_file.write_bytes(readme_text.encode("utf-8"))
+    uploads = []
+
+    class FakeApi:
+        def model_info(self, repo_id, **kw):
+            return type("Info", (), {"sha": sha, "card_data": None})()
+
+        def hf_hub_download(self, repo_id, filename, **kw):
+            if download_exc is not None:
+                raise download_exc
+            if readme_text is None:
+                raise EntryNotFoundError("no README.md")
+            return str(readme_file)
+
+        def upload_file(self, **kw):
+            uploads.append(kw)
+
+    monkeypatch.setattr(hub, "_api", lambda: FakeApi())
+    return uploads
+
+
+def test_tag_repo_preserves_other_frontmatter_fields(tmp_path, monkeypatch):
     """Adding a discovery tag must not disturb license/pipeline_tag/datasets already on the card."""
-    pushed = {}
-
-    class FakeCardData:
-        def __init__(self, tags=None, **extra):
-            self.tags = list(tags or [])
-            for k, v in extra.items():
-                setattr(self, k, v)
-
-    class FakeCard:
-        def __init__(self, data):
-            self.data = data
-
-        def push_to_hub(self, repo_id, repo_type=None):
-            pushed["data"] = self.data
-
-    existing = FakeCardData(
-        tags=["blackhole"],
-        license="apache-2.0",
-        pipeline_tag="text-generation",
-        library_name="transformers",
-        datasets=["episod/tt-tnt-corpus"],
+    initial = (
+        "---\n"
+        "tags:\n"
+        "- blackhole\n"
+        "license: apache-2.0\n"
+        "pipeline_tag: text-generation\n"
+        "library_name: transformers\n"
+        "datasets:\n"
+        "- episod/tt-tnt-corpus\n"
+        "---\n\n"
+        "# Model\n"
     )
-
-    def fake_load(repo_id):
-        return FakeCard(existing)
-
-    import huggingface_hub
-    monkeypatch.setattr(huggingface_hub, "ModelCard",
-                        type("MC", (), {"load": staticmethod(fake_load)}))
-    monkeypatch.setattr(huggingface_hub, "ModelCardData", FakeCardData)
+    uploads = _fake_hub(tmp_path, monkeypatch, initial)
 
     hub.tag_repo("episod/tt-tnt", ["tt-model-cache", "llama"])
 
-    result = pushed["data"]
-    assert set(result.tags) == {"blackhole", "tt-model-cache", "llama"}
-    # The fields tag_repo has no business touching must survive untouched.
-    assert result.license == "apache-2.0"
-    assert result.pipeline_tag == "text-generation"
-    assert result.library_name == "transformers"
-    assert result.datasets == ["episod/tt-tnt-corpus"]
+    assert len(uploads) == 1
+    assert uploads[0]["parent_commit"] == "abc123"
+    written = uploads[0]["path_or_fileobj"].decode("utf-8")
+    meta = yaml.safe_load(written.split("---")[1])
+    assert set(meta["tags"]) == {"blackhole", "tt-model-cache", "llama"}
+    assert meta["license"] == "apache-2.0"
+    assert meta["pipeline_tag"] == "text-generation"
+    assert meta["library_name"] == "transformers"
+    assert meta["datasets"] == ["episod/tt-tnt-corpus"]
+    assert "# Model\n" in written
 
 
-def test_tag_repo_still_works_on_a_card_with_no_frontmatter(monkeypatch):
-    """A brand-new repo's card has no `data.tags` at all yet; tag_repo must still tag it."""
-    pushed = {}
-
-    class FakeCardData:
-        def __init__(self, tags=None):
-            self.tags = list(tags or [])
-
-    class FakeCard:
-        def __init__(self):
-            self.data = object()  # no `tags` attribute at all, like ModelCard("")
-
-        def push_to_hub(self, repo_id, repo_type=None):
-            pushed["data"] = self.data
-
-    def fake_load(repo_id):
-        return FakeCard()
-
-    import huggingface_hub
-    monkeypatch.setattr(huggingface_hub, "ModelCard",
-                        type("MC", (), {"load": staticmethod(fake_load)}))
-    monkeypatch.setattr(huggingface_hub, "ModelCardData", FakeCardData)
+def test_tag_repo_still_works_on_a_card_with_no_frontmatter(tmp_path, monkeypatch):
+    """A brand-new repo's card has no frontmatter at all yet; tag_repo must still tag it."""
+    uploads = _fake_hub(tmp_path, monkeypatch, "# Plain card\n")
 
     hub.tag_repo("me/new-bundle", ["tt-model-cache", "blackhole"])
 
-    assert set(pushed["data"].tags) == {"tt-model-cache", "blackhole"}
+    assert len(uploads) == 1
+    written = uploads[0]["path_or_fileobj"].decode("utf-8")
+    meta = yaml.safe_load(written.split("---")[1])
+    assert set(meta["tags"]) == {"tt-model-cache", "blackhole"}
+    assert "# Plain card\n" in written
+
+
+@pytest.mark.parametrize("exc", [LocalEntryNotFoundError("offline"), ConnectionError("hub 503")])
+def test_tag_repo_never_wipes_readme_on_transient_read_error(tmp_path, monkeypatch, exc):
+    """Transient download failures must raise with zero upload rather than blanking README."""
+    uploads = _fake_hub(tmp_path, monkeypatch, "# Existing README\n", download_exc=exc)
+
+    with pytest.raises(type(exc)):
+        hub.tag_repo("me/bundle", ["tt-model-cache"], summary="fast")
+    assert uploads == []
