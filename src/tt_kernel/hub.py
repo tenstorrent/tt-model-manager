@@ -813,6 +813,22 @@ def fetch_manifest(repo_id: str, revision: Optional[str]) -> Manifest:
     return Manifest.from_json(Path(path).read_text())
 
 
+def fetch_readme(repo_id: str, revision: Optional[str] = None) -> Optional[str]:
+    """The repo's README.md text, or None when it has none."""
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
+
+    try:
+        path = hf_hub_download(
+            repo_id=repo_id, repo_type=_REPO_TYPE, filename="README.md", revision=revision
+        )
+    except LocalEntryNotFoundError:
+        raise
+    except EntryNotFoundError:
+        return None
+    return Path(path).read_text()
+
+
 def search(
     query: str,
     limit: int = 50,
