@@ -2094,6 +2094,30 @@ def _refuse_a_listing_with_card_gaps(
     )
 
 
+def _refuse_a_hand_written_card(text: Optional[str], manifest: "Manifest", where: str,
+                                remedy: str) -> None:
+    """Refuse a container package whose README.md is not the card `package` generated."""
+    from . import container_cli
+
+    generated = container_cli.card_is_generated(text, manifest)
+    if generated is None:
+        console.note(
+            f"{where} was packaged by a tt-model that did not record its model card, so "
+            "the card cannot be checked against the generator",
+            marker="!", style="warning",
+        )
+        return
+    if generated:
+        return
+    raise _err(
+        f"the model card in {where} is not the one `tt-model package --container` "
+        "generated.\n"
+        "  Every container package carries the same generated card, so a reader finds the\n"
+        "  same sections in the same place for every model. Card text goes in the `card:`\n"
+        "  block of tt-model.yaml, never straight into README.md.\n" + remedy
+    )
+
+
 def _fetch_manifest_for_listing(repo_id: str) -> "Optional[Manifest]":
     """The published manifest, for the listing gate — or None when there is none to judge.
 
@@ -2163,6 +2187,15 @@ def publish(
     if fetched is not None and getattr(fetched, "container", None) is not None:
         _refuse_a_listing_with_card_gaps(
             fetched.container.card, repo_id, missing_card_is_a_gap=False, context="publish")
+        from .container_cli import CARD_DIGEST_KEY
+
+        if (fetched.container.built or {}).get(CARD_DIGEST_KEY):
+            readme = _hub(lambda: hub.fetch_readme(repo_id), repo_id, what="Inspect",
+                          consequence="the repo was not made public and was not listed")
+            _refuse_a_hand_written_card(
+                readme, fetched, repo_id,
+                "  → move the text into `card:`, re-package, push, and run "
+                "`tt-model publish` again.")
     try:
         was_private = hub.is_private(repo_id)
     except Exception as exc:  # noqa: BLE001
@@ -2660,6 +2693,11 @@ def push(
     target = repo or (cmani.container.built or {}).get("repo")
     if not target:
         raise _err(f"{out} records no target repo; pass --repo namespace/name.")
+    readme_path = out / "README.md"
+    _refuse_a_hand_written_card(
+        readme_path.read_text() if readme_path.is_file() else None, cmani, str(out),
+        "  → move the text into `card:`, then re-run `tt-model package --container` and "
+        "push again.")
     # Read BEFORE the upload: `push_container` re-uploads the model card `package` rendered
     # from the manifest alone, whose tag set does not include the catalog tag. Without this a
     # plain re-push (a card-only update) would overwrite the frontmatter and silently DELIST a

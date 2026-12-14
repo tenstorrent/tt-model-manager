@@ -1742,9 +1742,11 @@ def finalize(staged: Staged, *, echo: Optional[Callable[[str], None]] = None) ->
         echo("exporting image to an OCI layout (most of the repo's size)")
     oci.save(staged.image, out / "image")
 
-    (out / "README.md").write_text(
-        render_model_card(m, staged.built)
-    )
+    from .container_cli import CARD_DIGEST_KEY, card_digest
+
+    card = render_model_card(m, staged.built)
+    (out / "README.md").write_text(card)
+    staged.built[CARD_DIGEST_KEY] = card_digest(card)
     wire = m.to_wire(
         image_tag=staged.image,
         digest=staged.digest,
