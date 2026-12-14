@@ -1245,6 +1245,22 @@ def test_package_end_to_end_produces_a_publishable_directory(tmp_path, monkeypat
     assert not staged.ctx.exists()
 
 
+def test_package_records_a_digest_of_the_card_it_generated(tmp_path, monkeypatch):
+    from tt_kernel import container_cli
+
+    _no_network(monkeypatch)
+    _fake_docker(tmp_path, monkeypatch, FAKE_DOCKER)
+    metal = _fake_metal(tmp_path)
+    staged = build.stage(_manifest_file(tmp_path, metal), out_root=tmp_path / "out")
+    build.run_build(staged)
+    out = build.finalize(staged)
+
+    m = container_cli.is_package_dir(out)
+    card = (out / "README.md").read_text()
+    assert container_cli.card_is_generated(card, m) is True
+    assert container_cli.card_is_generated(card + "\nmy own section\n", m) is False
+
+
 def test_the_published_manifest_is_a_readable_v5_1_document(tmp_path, monkeypatch):
     from tt_kernel.manifest import Manifest
 

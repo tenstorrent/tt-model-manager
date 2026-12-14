@@ -219,6 +219,48 @@ def test_publish_lists_a_bundle_whose_card_is_complete(monkeypatch):
     assert effects == [("list", "me/x", True)]
 
 
+_GENERATED = "# x on Tenstorrent\n\ntt serve me/x\n"
+
+
+def _wire_with_digest():
+    from tt_kernel import container_cli
+
+    wire = _wire_with_card(performance="41 ms/token", limitations="p150x4 only")
+    wire.container.built["card_sha256"] = container_cli.card_digest(_GENERATED)
+    return wire
+
+
+def test_publish_refuses_a_card_replaced_on_the_hub(monkeypatch):
+    effects = _wire_hub(monkeypatch, _wire_with_digest(), private=True)
+    monkeypatch.setattr(hub, "fetch_readme", lambda repo_id: "# my own card\n")
+    res = runner.invoke(cli.app, ["publish", "me/x"])
+    assert res.exit_code != 0
+    assert effects == []
+    assert "not the one `tt-model package --container`" in res.output
+
+
+def test_publish_accepts_the_generated_card_after_tag_and_review_edits(monkeypatch):
+    effects = _wire_hub(monkeypatch, _wire_with_digest())
+    live = ("---\ntags:\n- tenstorrent\n- tt-model-catalog\n---\n"
+            f"<!-- {hub.ATTRIBUTION_MARKER} -->\n> credit\n<!-- /{hub.ATTRIBUTION_MARKER} -->\n\n"
+            + _GENERATED)
+    monkeypatch.setattr(hub, "fetch_readme", lambda repo_id: live)
+    res = runner.invoke(cli.app, ["publish", "me/x"])
+    assert res.exit_code == 0, res.output
+    assert effects == [("list", "me/x", True)]
+
+
+def test_publish_fails_closed_when_the_card_cannot_be_read(monkeypatch):
+    effects = _wire_hub(monkeypatch, _wire_with_digest(), private=True)
+
+    def boom(repo_id):
+        raise ConnectionError("no route")
+    monkeypatch.setattr(hub, "fetch_readme", boom)
+    res = runner.invoke(cli.app, ["publish", "me/x"])
+    assert res.exit_code != 0
+    assert effects == []
+
+
 def test_publish_still_works_for_a_bundle_published_before_cards_rode_the_wire(monkeypatch):
     """`container.card` is None there. That is "cannot tell", not "sections missing" —
     it must not make an already-published bundle retroactively unlistable."""

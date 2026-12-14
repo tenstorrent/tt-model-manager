@@ -3344,3 +3344,63 @@ def test_serve_prefers_a_later_v6_install_over_a_stale_pulled_container(tmp_path
     assert res.exit_code == 0, res.output
     assert served == ["org/x"]
     assert container_cli.resolve_target("org/x") is None
+
+
+# -- the generated-card gate on push ---------------------------------------------------
+# `package` records a digest of the card it rendered; `push` refuses a README.md that no
+# longer matches it, before anything is uploaded.
+
+
+def _staged_with_generated_card(tmp_path, body="# my-model on Tenstorrent\n\ntt serve raahem/qwen\n"):
+    out = _staged(tmp_path)
+    mpath = out / "tt_kernel_manifest.json"
+    raw = json.loads(mpath.read_text())
+    raw["container"]["built"]["card_sha256"] = container_cli.card_digest(body)
+    mpath.write_text(json.dumps(raw))
+    (out / "README.md").write_text("---\ntags:\n- tenstorrent\n---\n" + body)
+    return out
+
+
+def test_push_refuses_a_hand_written_card(tmp_path, monkeypatch):
+    order = _push_hub(monkeypatch, listed=False)
+    out = _staged_with_generated_card(tmp_path)
+    (out / "README.md").write_text("# my own card\n")
+    res = runner.invoke(cli.app, ["push", str(out)])
+    assert res.exit_code != 0
+    assert order == []
+    assert "not the one `tt-model package --container`" in res.output
+    assert "card:" in res.output
+
+
+def test_push_refuses_a_package_whose_card_was_deleted(tmp_path, monkeypatch):
+    order = _push_hub(monkeypatch, listed=False)
+    out = _staged_with_generated_card(tmp_path)
+    (out / "README.md").unlink()
+    res = runner.invoke(cli.app, ["push", str(out)])
+    assert res.exit_code != 0 and order == []
+
+
+def test_push_accepts_the_generated_card(tmp_path, monkeypatch):
+    order = _push_hub(monkeypatch, listed=False)
+    res = runner.invoke(cli.app, ["push", str(_staged_with_generated_card(tmp_path))])
+    assert res.exit_code == 0, res.output
+    assert order == ["create", "upload"]
+
+
+def test_a_repointed_quickstart_is_still_the_generated_card(tmp_path, monkeypatch):
+    monkeypatch.setattr(hub, "push_large_folder", lambda *a, **k: None)
+    out = _staged_with_generated_card(tmp_path)
+    m = container_cli.is_package_dir(out)
+    container_cli.push_container(str(out), m, "other/repo")
+    text = (out / "README.md").read_text()
+    assert "tt serve other/repo" in text
+    assert container_cli.card_is_generated(text, m) is True
+
+
+def test_push_only_warns_for_a_package_that_recorded_no_card_digest(tmp_path, monkeypatch):
+    order = _push_hub(monkeypatch, listed=False)
+    res = runner.invoke(cli.app, ["push", str(_staged(tmp_path))])
+    assert res.exit_code == 0, res.output
+    assert order == ["create", "upload"]
+    assert "cannot be checked against the generator" in " ".join(res.output.split())
+

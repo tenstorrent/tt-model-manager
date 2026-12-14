@@ -16,6 +16,7 @@ looks like the rest of the tool. The modules underneath (``build``, ``container`
 from __future__ import annotations
 
 import errno
+import hashlib
 import re
 import shlex
 import shutil
@@ -240,6 +241,33 @@ def _repoint_card_quickstart(readme: Path, new_repo: str) -> bool:
         return False
     readme.write_text(swapped)
     return True
+
+
+CARD_DIGEST_KEY = "card_sha256"
+
+
+def card_digest(text: str) -> str:
+    """sha256 of a card's body, blind to what tt-model itself rewrites after `package`.
+
+    That is the frontmatter (catalog tag, review keys), the Quickstart repo a
+    ``push --repo`` repoints, and the attribution block ``verify`` prepends.
+    """
+    if text.startswith("---\n"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            text = text[end + 4:]
+    text = hub._ATTRIBUTION_RE.sub("", text)
+    text = _QUICKSTART_CMD.sub(lambda mo: mo.group(1) + "<repo>", text)
+    text = _QUICKSTART_INLINE.sub(lambda mo: mo.group(1) + "<repo>" + mo.group(2), text)
+    return hashlib.sha256(text.strip().encode()).hexdigest()
+
+
+def card_is_generated(text: Optional[str], manifest: Manifest) -> Optional[bool]:
+    """Is ``text`` the card `package` rendered? None when the package recorded no digest."""
+    recorded = (manifest.container.built or {}).get(CARD_DIGEST_KEY)
+    if not recorded:
+        return None
+    return text is not None and card_digest(text) == recorded
 
 
 def push_container(staged_dir: str, manifest: Manifest, repo_id: str) -> None:
