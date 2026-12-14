@@ -213,6 +213,11 @@ def _hub(op, repo_id: str, *, what: str, consequence: Optional[str] = None,
         raise _fail_card(what, diagnosis, consequence=consequence)
 
 
+def _classify_write(exc: BaseException, repo_id: str) -> dict:
+    """``hub.classify_write_error`` with the local login state filled in."""
+    return hub.classify_write_error(exc, repo_id, logged_in=auth.has_token())
+
+
 def _require_repo_id(repo_id: str, *, what: str, consequence: Optional[str] = None) -> None:
     """Refuse an id that cannot name a Hub bundle (no ``namespace/``) before asking the Hub.
 
@@ -2355,7 +2360,8 @@ def describe(
         raise _err("--clear and a summary conflict: pass a summary to set it, "
                    "or --clear alone to remove it.")
     if clear:
-        cleared = _hub(lambda: hub.set_summary(repo_id, None), repo_id, what="Describe")
+        cleared = _hub(lambda: hub.set_summary(repo_id, None), repo_id, what="Describe",
+                       classify=_classify_write)
         if cleared:
             console.milestone(f"cleared the summary for {repo_id}")
         else:
@@ -2370,7 +2376,8 @@ def describe(
             console.note(f"no summary set for {repo_id}", marker="○")
         return
     text = _validate_summary(summary, clear_hint="Pass --clear to remove it.")
-    _hub(lambda: hub.set_summary(repo_id, text), repo_id, what="Describe")
+    _hub(lambda: hub.set_summary(repo_id, text), repo_id, what="Describe",
+         classify=_classify_write)
     console.milestone(f'set the summary for {repo_id}: "{text}"')
 
 
@@ -2514,16 +2521,19 @@ def verify(
     _hub(lambda: hub.annotate_review(target, source=source, revision=state.sha,
                                      reviewer=reviewer, reviewed_at=reviewed_at),
          target, what="Verify",
-         consequence=f"{target} exists, private, with no review record — re-run to finish")
+         consequence=f"{target} exists, private, with no review record — re-run to finish",
+         classify=_classify_write)
     # Explicit rather than relying on the copy inheriting the tag: a source that was
     # public-but-unlisted would otherwise produce a copy nobody can find.
     _hub(lambda: hub.set_catalog_listing(target, listed=True), target, what="Verify",
-         consequence=f"{target} is reviewed but private and unlisted — re-run to finish")
+         consequence=f"{target} is reviewed but private and unlisted — re-run to finish",
+         classify=_classify_write)
     # Last, so the copy is only public once it is complete. The private copy still
     # carries the source's catalog tag, so someone whose token can see private org repos
     # may see it before this.
     _hub(lambda: hub.set_visibility(target, private=False), target, what="Verify",
-         consequence=f"{target} is reviewed and listed but still private — re-run to finish")
+         consequence=f"{target} is reviewed and listed but still private — re-run to finish",
+         classify=_classify_write)
 
     console.milestone(
         f"{resumed or 'copied'} {source} to {target} as verified by "
@@ -2549,7 +2559,8 @@ def unverify(
             f"  Pass the copy's id — the {TT_ORG}/... repo shown in `tt model list` —\n"
             "  not the community bundle it was made from."
         )
-    _hub(lambda: hub.set_catalog_listing(repo_id, listed=False), repo_id, what="Unverify")
+    _hub(lambda: hub.set_catalog_listing(repo_id, listed=False), repo_id, what="Unverify",
+         classify=_classify_write)
     console.milestone(
         f"withdrew {repo_id} from the community catalog — the repo and its reviewed "
         "content are unchanged, and the bundle it was copied from is unaffected"

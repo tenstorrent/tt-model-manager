@@ -1040,6 +1040,45 @@ def classify_hub_error(exc: BaseException, repo_id: str, *, weights: bool = Fals
     }
 
 
+def classify_write_error(exc: BaseException, repo_id: str, *, logged_in: bool) -> dict:
+    """``classify_hub_error`` for a write to ``repo_id`` (its model card or settings).
+
+    The read wording blames read scope or a mistyped id; a failed write is usually a
+    missing login or no write access, so say that instead.
+    """
+    from huggingface_hub.utils import RepositoryNotFoundError
+
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    text = str(exc)
+    if not logged_in and (status in (401, 403, 404) or isinstance(exc, RepositoryNotFoundError)):
+        return {
+            "cause": "you are not logged in",
+            "detail": f"Changing {repo_id} needs a Hugging Face login with write access, "
+                      "and there is no token on this machine.",
+            "evidence": _evidence(text),
+            "actions": ["tt-model login   # with a write token"],
+        }
+    if status == 401:
+        return {
+            "cause": "your token was rejected",
+            "detail": f"The Hub refused this token for {repo_id} with 401. It is expired or "
+                      "invalid.",
+            "evidence": _evidence(text),
+            "actions": ["tt-model login   # with a write token",
+                        "hf auth whoami   # who the Hub thinks you are"],
+        }
+    if status == 403:
+        return {
+            "cause": f"you do not have write access to {repo_id}",
+            "detail": f"The Hub refused to change {repo_id} for this account. The token may be "
+                      "read-only, or the repo belongs to a user or org you cannot write to.",
+            "evidence": _evidence(text),
+            "actions": ["hf auth whoami   # the token's account, orgs and role",
+                        "tt-model login   # with a write token for that namespace"],
+        }
+    return classify_hub_error(exc, repo_id)
+
+
 def classify_copy_error(exc: BaseException, source: str, target: str) -> dict:
     """``classify_hub_error`` for ``duplicate_into_org``: a 403 is the target org refusing.
 
