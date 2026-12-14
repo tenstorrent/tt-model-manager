@@ -2804,7 +2804,25 @@ def push(
     if wire_manifest is not None and wire_manifest.is_thin:
         if not repo:
             raise _err("A staged v6 directory records no Hub target; pass --repo namespace/name.")
+        staged_readme = out / "README.md"
+        prev_summary: Optional[str] = None
+        if staged_readme.is_file():
+            try:
+                local_summary = hub.summary_of_readme(staged_readme)
+            except ValueError as exc:
+                raise _err(f"Cannot read {staged_readme}: {exc}")
+            if local_summary is None:
+                try:
+                    prev_summary = hub.read_summary_if_exists(repo)
+                except Exception as exc:  # noqa: BLE001
+                    console.note(f"could not read the current summary for {repo}, so this push "
+                                 f"may drop it: {exc}", marker="!", style="warning")
+                    console.note(f"set it again with: tt-model describe {repo} -- <summary>",
+                                 marker="→", wrap=False)
         _ensure_repo(repo, private)
+        # Embed only for the upload; the staged directory stays byte-identical afterwards.
+        if prev_summary:
+            hub.embed_summary_in_readme(staged_readme, prev_summary)
         try:
             hub.push_folder(
                 repo,
@@ -2815,6 +2833,11 @@ def push(
             )
         except hub.ForeignFilesError as e:
             raise _err(str(e))
+        finally:
+            if prev_summary:
+                hub.remove_summary_from_readme(staged_readme)
+        if prev_summary:
+            console.note(f"kept the summary for {repo}", marker="•")
         if publish:
             try:
                 hub.set_catalog_listing(repo, listed=True)

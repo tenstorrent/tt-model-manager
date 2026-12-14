@@ -781,3 +781,51 @@ def test_package_thin_summary_flag_staging_guards_and_atomic_preservation(tmp_pa
     ])
     assert res_hint.exit_code == 0, res_hint.output
     assert "tt-model describe me/qwen-thin -- --clear" in res_hint.output
+
+
+def _staged_v6_with_readme(tmp_path):
+    from tt_kernel import packaging
+
+    model_py = tmp_path / "model.py"
+    model_py.write_text("class C: pass\n")
+    readme = tmp_path / "README.md"
+    readme.write_text("---\nlicense: apache-2.0\n---\n\n# Qwen v6\n")
+    staged = tmp_path / "staged"
+    packaging.stage_thin_package(
+        staged, name="qwen-v6", arch="blackhole", model_py=model_py,
+        vllm_metadata={"arch": "QwenForCausalLM", "main_class": "model:C"},
+        tt_kernel_version="0.0.0", readme=readme,
+    )
+    return staged
+
+
+def test_v6_folder_push_keeps_a_remote_summary(tmp_path, monkeypatch):
+    staged = _staged_v6_with_readme(tmp_path)
+    before = (staged / "README.md").read_bytes()
+    uploaded = []
+    monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "push_folder", lambda repo_id, folder, commit_message, **kw:
+                        uploaded.append(hub.summary_of_readme(Path(folder) / "README.md")))
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: "existing remote blurb")
+
+    res = runner.invoke(cli.app, ["push", str(staged), "--repo", "me/qwen-v6"])
+    assert res.exit_code == 0, res.output
+    assert uploaded == ["existing remote blurb"]
+    assert "kept the summary" in res.output
+    assert (staged / "README.md").read_bytes() == before  # staged bytes left untouched
+
+
+def test_v6_folder_push_warns_when_the_summary_cannot_be_read(tmp_path, monkeypatch):
+    staged = _staged_v6_with_readme(tmp_path)
+    uploaded = []
+    monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "push_folder", lambda repo_id, folder, commit_message, **kw:
+                        uploaded.append(hub.summary_of_readme(Path(folder) / "README.md")))
+    monkeypatch.setattr(hub, "read_summary_if_exists",
+                        lambda r: (_ for _ in ()).throw(ConnectionError("503")))
+
+    res = runner.invoke(cli.app, ["push", str(staged), "--repo", "me/qwen-v6"])
+    assert res.exit_code == 0, res.output
+    assert uploaded == [None]
+    assert "could not read the current summary" in res.output
+    assert "tt-model describe me/qwen-v6" in res.output
