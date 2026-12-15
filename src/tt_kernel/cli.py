@@ -2832,6 +2832,7 @@ def push(
                                  marker="→", wrap=False)
         _ensure_repo(repo, private)
         # Embed only for the upload; the staged directory stays byte-identical afterwards.
+        original_readme = staged_readme.read_bytes() if prev_summary else None
         if prev_summary:
             hub.embed_summary_in_readme(staged_readme, prev_summary)
         try:
@@ -2845,8 +2846,8 @@ def push(
         except hub.ForeignFilesError as e:
             raise _err(str(e))
         finally:
-            if prev_summary:
-                hub.remove_summary_from_readme(staged_readme)
+            if original_readme is not None:
+                staged_readme.write_bytes(original_readme)
         if prev_summary:
             console.note(f"kept the summary for {repo}", marker="•")
         if publish:

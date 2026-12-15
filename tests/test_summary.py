@@ -789,7 +789,7 @@ def _staged_v6_with_readme(tmp_path):
     model_py = tmp_path / "model.py"
     model_py.write_text("class C: pass\n")
     readme = tmp_path / "README.md"
-    readme.write_text("---\nlicense: apache-2.0\n---\n\n# Qwen v6\n")
+    readme.write_text("---\n# authored by hand\nlicense: apache-2.0\ntags: [llm, qwen]\n---\n\n# Qwen v6\n")
     staged = tmp_path / "staged"
     packaging.stage_thin_package(
         staged, name="qwen-v6", arch="blackhole", model_py=model_py,
