@@ -92,3 +92,37 @@ def test_tag_repo_never_wipes_readme_on_transient_read_error(tmp_path, monkeypat
     with pytest.raises(type(exc)):
         hub.tag_repo("me/bundle", ["tt-model-cache"], summary="fast")
     assert uploads == []
+
+
+_COMMENTED_CARD = (
+    "---\n"
+    "# keep me\n"
+    "tags: [llama, tt-model-cache, tt-model-catalog]\n"
+    "tt_model_summary: fast\n"
+    "---\n\n"
+    "# Model\n"
+)
+
+
+def test_set_summary_unchanged_does_not_upload(tmp_path, monkeypatch):
+    uploads = _fake_hub(tmp_path, monkeypatch, _COMMENTED_CARD)
+    assert hub.set_summary("o/m", "fast") is False
+    assert uploads == []
+
+
+def test_set_catalog_listing_already_listed_does_not_upload(tmp_path, monkeypatch):
+    uploads = _fake_hub(tmp_path, monkeypatch, _COMMENTED_CARD)
+    assert hub.set_catalog_listing("o/m", listed=True) is False
+    assert uploads == []
+
+
+def test_set_catalog_listing_adds_missing_tag(tmp_path, monkeypatch):
+    uploads = _fake_hub(tmp_path, monkeypatch, "---\ntags: [llama]\n---\n")
+    assert hub.set_catalog_listing("o/m", listed=True) is True
+    assert len(uploads) == 1
+
+
+def test_tag_repo_unchanged_does_not_upload(tmp_path, monkeypatch):
+    uploads = _fake_hub(tmp_path, monkeypatch, _COMMENTED_CARD)
+    assert hub.tag_repo("o/m", ["llama", "tt-model-cache"], summary="fast") is False
+    assert uploads == []

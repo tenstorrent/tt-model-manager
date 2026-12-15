@@ -55,7 +55,7 @@ def test_publish_makes_a_private_repo_public_then_lists(monkeypatch):
     monkeypatch.setattr(hub, "set_visibility",
                         lambda repo_id, private: flipped.append((repo_id, private)))
     monkeypatch.setattr(hub, "set_catalog_listing",
-                        lambda repo_id, listed: listings.append((repo_id, listed)))
+                        lambda repo_id, listed: (listings.append((repo_id, listed)), True)[1])
 
     res = runner.invoke(cli.app, ["publish", "me/private-bundle"])
     assert res.exit_code == 0, res.output
@@ -78,7 +78,7 @@ def test_publish_reports_through_the_phase_body_not_raw_echo(monkeypatch):
     monkeypatch.setattr(hub, "fetch_manifest", _no_manifest)
     monkeypatch.setattr(hub, "is_private", lambda repo_id: True)
     monkeypatch.setattr(hub, "set_visibility", lambda repo_id, private: None)
-    monkeypatch.setattr(hub, "set_catalog_listing", lambda repo_id, listed: None)
+    monkeypatch.setattr(hub, "set_catalog_listing", lambda repo_id, listed: True)
 
     res = runner.invoke(cli.app, ["publish", "me/private-bundle"])
     assert res.exit_code == 0, res.output
@@ -95,7 +95,7 @@ def test_publish_lists_public_repo(monkeypatch):
     monkeypatch.setattr(hub, "fetch_manifest", _no_manifest)
     monkeypatch.setattr(hub, "is_private", lambda repo_id: False)
     monkeypatch.setattr(hub, "set_catalog_listing",
-                        lambda repo_id, listed: calls.append((repo_id, listed)))
+                        lambda repo_id, listed: (calls.append((repo_id, listed)), True)[1])
 
     res = runner.invoke(cli.app, ["publish", "me/public-bundle"])
     assert res.exit_code == 0
@@ -106,7 +106,7 @@ def test_publish_lists_public_repo(monkeypatch):
 def test_unpublish_delists(monkeypatch):
     calls = []
     monkeypatch.setattr(hub, "set_catalog_listing",
-                        lambda repo_id, listed: calls.append((repo_id, listed)))
+                        lambda repo_id, listed: (calls.append((repo_id, listed)), True)[1])
 
     res = runner.invoke(cli.app, ["unpublish", "me/public-bundle"])
     assert res.exit_code == 0
@@ -623,7 +623,7 @@ def test_classify_copy_error_defers_to_the_general_classifier_for_other_failures
 def test_unverify_delists_the_copy_and_keeps_it(monkeypatch):
     calls = []
     monkeypatch.setattr(hub, "set_catalog_listing",
-                        lambda rid, listed: calls.append((rid, listed)))
+                        lambda rid, listed: (calls.append((rid, listed)), True)[1])
     res = runner.invoke(cli.app, ["unverify", f"{TT_ORG}/Qwen3-32B"])
     assert res.exit_code == 0, res.output
     assert calls == [(f"{TT_ORG}/Qwen3-32B", False)]
@@ -859,3 +859,23 @@ def test_read_review_propagates_a_real_failure(monkeypatch):
 def test_read_review_reports_the_recorded_source(monkeypatch):
     _fake_card(monkeypatch, data={hub.VERIFIED_SOURCE_KEY: "me/listed"})
     assert hub.read_review(f"{TT_ORG}/x")[hub.VERIFIED_SOURCE_KEY] == "me/listed"
+
+
+def test_publish_already_listed_says_so_without_claiming_a_listing(monkeypatch):
+    monkeypatch.setattr(hub, "fetch_manifest", _no_manifest)
+    monkeypatch.setattr(hub, "is_private", lambda repo_id: False)
+    monkeypatch.setattr(hub, "set_catalog_listing", lambda repo_id, listed: False)
+
+    res = runner.invoke(cli.app, ["publish", "me/public-bundle"])
+    assert res.exit_code == 0, res.output
+    assert "already listed" in res.output
+    assert "listed me/public-bundle in the community catalog" not in res.output
+
+
+def test_unpublish_when_not_listed_changes_nothing(monkeypatch):
+    monkeypatch.setattr(hub, "set_catalog_listing", lambda repo_id, listed: False)
+
+    res = runner.invoke(cli.app, ["unpublish", "me/public-bundle"])
+    assert res.exit_code == 0, res.output
+    assert "not listed" in res.output
+    assert "delisted" not in res.output

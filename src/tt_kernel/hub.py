@@ -446,7 +446,7 @@ def _existing_tags(meta: dict) -> set[str]:
     return {str(t) for t in (raw_tags or [])}
 
 
-def tag_repo(repo_id: str, tags: List[str], *, summary: Optional[str] = None) -> None:
+def tag_repo(repo_id: str, tags: List[str], *, summary: Optional[str] = None) -> bool:
     """Write metadata tags (and optional summary) to a repo's model card frontmatter.
 
     Mutates only ``tags`` (and ``tt_model_summary`` when given) in raw YAML frontmatter so
@@ -456,16 +456,23 @@ def tag_repo(repo_id: str, tags: List[str], *, summary: Optional[str] = None) ->
     text = normalize_summary(summary)
 
     def _mutate(meta: dict, _missing: bool) -> bool:
-        meta["tags"] = sorted(_existing_tags(meta) | set(tags))
+        existing = _existing_tags(meta)
+        summary_same = not text or meta.get(TT_MODEL_SUMMARY_KEY) == text
+        if set(tags) <= existing and summary_same:
+            return False
+        meta["tags"] = sorted(existing | set(tags))
         if text:
             meta[TT_MODEL_SUMMARY_KEY] = text
         return True
 
-    _edit_remote_readme(repo_id, _mutate, commit_message="Update model card metadata")
+    return _edit_remote_readme(repo_id, _mutate, commit_message="Update model card metadata")
 
 
-def set_catalog_listing(repo_id: str, listed: bool) -> None:
+def set_catalog_listing(repo_id: str, listed: bool) -> bool:
     """Add or remove the community-catalog tag on a repo's model card.
+
+    Returns True if the card was updated, False when the tag was already in the wanted state
+    (nothing is uploaded).
 
     Listing is a deliberate opt-in, separate from ``push``: the web catalog shows only
     repos carrying ``TT_MODEL_CATALOG_TAG``. Removing it delists the repo from the
@@ -475,6 +482,8 @@ def set_catalog_listing(repo_id: str, listed: bool) -> None:
     def _mutate(meta: dict, missing: bool) -> bool:
         tags = _existing_tags(meta)
         if listed:
+            if TT_MODEL_CATALOG_TAG in tags:
+                return False
             tags.add(TT_MODEL_CATALOG_TAG)
             meta["tags"] = sorted(tags)
             return True
@@ -484,7 +493,7 @@ def set_catalog_listing(repo_id: str, listed: bool) -> None:
         meta["tags"] = sorted(tags)
         return True
 
-    _edit_remote_readme(
+    return _edit_remote_readme(
         repo_id,
         _mutate,
         commit_message="List in community catalog" if listed else "Remove from community catalog",
@@ -515,12 +524,14 @@ def set_summary(repo_id: str, summary: Optional[str]) -> bool:
     """Set (or clear) the short one-line summary shown next to a bundle in ``search``.
 
     Edits only ``tt_model_summary`` in raw YAML frontmatter at the live head commit SHA.
-    Returns True if the card was updated, False when clearing an already-absent summary.
+    Returns True if the card was updated, False when the summary is already as requested.
     """
     text = normalize_summary(summary)
 
     def _mutate(meta: dict, missing: bool) -> bool:
         if text:
+            if meta.get(TT_MODEL_SUMMARY_KEY) == text:
+                return False
             meta[TT_MODEL_SUMMARY_KEY] = text
             return True
         if missing or TT_MODEL_SUMMARY_KEY not in meta:

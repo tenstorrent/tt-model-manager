@@ -2298,7 +2298,9 @@ def publish(
             marker="!", style="warning",
         )
         hub.set_visibility(repo_id, private=False)
-    hub.set_catalog_listing(repo_id, listed=True)
+    if not hub.set_catalog_listing(repo_id, listed=True):
+        console.note(f"{repo_id} is already listed in the community catalog", marker="○")
+        return
     console.milestone(
         f"listed {repo_id} in the community catalog (public pointer only; content stays "
         f"yours) — delist with `tt-model unpublish {repo_id}`"
@@ -2311,7 +2313,9 @@ def unpublish(
     repo_id: str = typer.Argument(..., help="A listed bundle as namespace/name."),
 ) -> None:
     """Remove a bundle from the community catalog. The repo itself is untouched."""
-    hub.set_catalog_listing(repo_id, listed=False)
+    if not hub.set_catalog_listing(repo_id, listed=False):
+        console.note(f"{repo_id} is not listed in the community catalog", marker="○")
+        return
     console.milestone(
         f"delisted {repo_id} from the community catalog (it drops off on the next crawl) "
         "— the repo and its content are unchanged"
@@ -2376,9 +2380,13 @@ def describe(
             console.note(f"no summary set for {repo_id}", marker="○")
         return
     text = _validate_summary(summary, clear_hint="Pass --clear to remove it.")
-    _hub(lambda: hub.set_summary(repo_id, text), repo_id, what="Describe",
-         classify=_classify_write)
-    console.milestone(f'set the summary for {repo_id}: "{text}"')
+    changed = _hub(lambda: hub.set_summary(repo_id, text), repo_id, what="Describe",
+                   classify=_classify_write)
+    if changed:
+        console.milestone(f'set the summary for {repo_id}: "{text}"')
+    else:
+        console.note(f"the summary for {repo_id} is already set to that; nothing changed",
+                     marker="○")
 
 
 # ------------------------------------------------------------------------ verify
@@ -2559,8 +2567,12 @@ def unverify(
             f"  Pass the copy's id — the {TT_ORG}/... repo shown in `tt model list` —\n"
             "  not the community bundle it was made from."
         )
-    _hub(lambda: hub.set_catalog_listing(repo_id, listed=False), repo_id, what="Unverify",
-         classify=_classify_write)
+    removed = _hub(lambda: hub.set_catalog_listing(repo_id, listed=False), repo_id,
+                   what="Unverify", classify=_classify_write)
+    if not removed:
+        console.note(f"{repo_id} is not listed in the community catalog; nothing changed",
+                     marker="○")
+        return
     console.milestone(
         f"withdrew {repo_id} from the community catalog — the repo and its reviewed "
         "content are unchanged, and the bundle it was copied from is unaffected"
