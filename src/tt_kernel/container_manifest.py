@@ -37,6 +37,7 @@ from pydantic import (
     model_validator,
 )
 
+from . import SUMMARY_MAXLEN
 from .manifest import (
     CONTAINER_SCHEMA,
     CardSpec,
@@ -327,7 +328,16 @@ class CardSettings(CardSpec):
         card._retired_notes = notes
         return card
 
-    @field_validator("license", "pipeline_tag", "base_model", mode="before")
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _summary_has_no_control_chars(cls, v):
+        from .hub import has_control_chars
+
+        if isinstance(v, str) and has_control_chars(v):
+            raise ValueError("card.summary must not contain control characters.")
+        return v
+
+    @field_validator("license", "pipeline_tag", "base_model", "summary", mode="before")
     @classmethod
     def _collapse_authored_whitespace(cls, v):
         """Normalise the fields that go into frontmatter VERBATIM.
@@ -348,6 +358,20 @@ class CardSettings(CardSpec):
         if isinstance(v, list):
             return [_flat(s) for s in v]
         return _flat(v)
+
+    @field_validator("summary")
+    @classmethod
+    def _summary_fits_one_line(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        if not v:
+            return None
+        if len(v) > SUMMARY_MAXLEN:
+            raise ValueError(
+                f"card.summary is {len(v)} characters; keep it to {SUMMARY_MAXLEN} or fewer — "
+                "it shares one line with the model name in `tt-model search`."
+            )
+        return v
 
     @model_validator(mode="after")
     def _license_is_a_hub_identifier(self) -> "CardSettings":
@@ -474,7 +498,9 @@ class ContainerManifest(BaseModel):
     kind: str = "vllm-plugin"  # launcher flavour; see tt_kernel.launchers.KINDS
     arch: str  # blackhole | wormhole_b0 — fixed by the build
 
-    source: Source
+    # Required by every kind that builds tt-metal; a kind built FROM an existing image
+    # (``BUILDS_FROM_IMAGE``, e.g. cohost) takes none.
+    source: Optional[Source] = None
     image: ImageSettings = Field(default_factory=ImageSettings)
     runtime: Dict[str, Any] = Field(default_factory=dict)  # shape is kind-specific
     serve: ServeSettings = Field(default_factory=ServeSettings)
@@ -594,6 +620,11 @@ class ContainerManifest(BaseModel):
             raise ContainerManifestError(
                 f"kind must be one of {tuple(sorted(KINDS))}, got {self.kind!r}"
             ) from None
+        if self.source is None and not getattr(launcher, "BUILDS_FROM_IMAGE", False):
+            raise ContainerManifestError(
+                f"kind {self.kind} builds tt-metal and needs a source: block "
+                "(tt_metal, code, ubuntu, python)"
+            )
         if "/" not in self.repo:
             raise ContainerManifestError(
                 f"repo must be a namespaced HF id (org/name), got {self.repo!r}"
@@ -689,6 +720,8 @@ class ContainerManifest(BaseModel):
         checkable, on a machine that does not have the author's tt-metal tree — a
         consumer reading a published package, or the test suite.
         """
+        if self.source is None:
+            return
         if not isinstance(self.source.tt_metal, GitSource):
             base = Path(root) if root is not None else Path(self.source.tt_metal).expanduser()
             missing = [c for c in self.source.code if not (base / c).exists()]

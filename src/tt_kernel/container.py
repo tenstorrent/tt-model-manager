@@ -55,6 +55,9 @@ LABEL = "org.tenstorrent.tt-model"
 #: directory). Read back by ``stop`` to scope a dirty-mesh reset, and by ``pick_free_devices``
 #: to know exactly what one of our own containers holds without re-parsing its device mounts.
 DEVICES_LABEL = f"{LABEL}.devices"
+#: Instance name of a serve started with ``--name``, so one model+profile can run more than once.
+INSTANCE_LABEL = f"{LABEL}.instance"
+_INSTANCE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
 #: Namespace for DESCRIPTIVE labels a UI (e.g. TT Studio) reads so it does not have to
 #: reverse-engineer a served package from its repo name, image name, or routes (issue #140).
@@ -69,26 +72,44 @@ def descriptor_labels(m: Manifest, profile: ServeProfile, port: int) -> Dict[str
     """The ``tt.model.*`` descriptor labels for a container serve, derived from the manifest.
 
     Answers a UI's "what is this package?" from what the manifest already encodes: the serving
-    stack (``kind``), whether it speaks the OpenAI chat API (the kind's launcher's
-    ``OPENAI_COMPATIBLE``), whether tool calling / reasoning parsing are on for this profile, the
+    stack (``kind``), whether it speaks the OpenAI chat API (``launchers.openai_compatible``:
+    the kind's fact, or a co-host group's members), whether tool calling / reasoning parsing are on for this profile, the
     port, and the schema. It does not invent a ``task`` value — that
     would need a new authored field (#140 open question) — so an image-gen package is reported as
     ``kind=tt-dit-server`` / ``openai_compatible=false`` (enough to stop a consumer registering it
     as chat) rather than mislabelled.
     """
-    from .launchers import launcher_for  # deferred: launchers -> boot_progress -> container
+    from .launchers import openai_compatible  # deferred: launchers -> boot_progress -> container
 
     spec = m.container
     assert spec is not None
     caps = profile.capabilities
     return {
         f"{DESCRIPTOR_LABEL_NS}.kind": spec.kind,
-        f"{DESCRIPTOR_LABEL_NS}.openai_compatible": _b(launcher_for(spec.kind).OPENAI_COMPATIBLE),
+        f"{DESCRIPTOR_LABEL_NS}.openai_compatible": _b(openai_compatible(spec.kind, spec.runtime)),
         f"{DESCRIPTOR_LABEL_NS}.tool_calling": _b(bool(caps and caps.tool_parser)),
         f"{DESCRIPTOR_LABEL_NS}.reasoning": _b(bool(caps and caps.reasoning_parser)),
         f"{DESCRIPTOR_LABEL_NS}.port": str(port),
         f"{DESCRIPTOR_LABEL_NS}.manifest_schema": m.schema_version,
     }
+
+
+def published_ports(m: Manifest, profile: ServeProfile) -> List[int]:
+    """Host ports a serve publishes: the profile's port, or every member's for a co-host kind."""
+    from .launchers import launcher_for  # deferred: launchers -> boot_progress -> container
+
+    spec = m.container
+    assert spec is not None
+    hook = getattr(launcher_for(spec.kind), "published_ports", None)
+    return hook(m, profile) if hook else [profile.port or DEFAULT_PORT]
+
+
+def port_span(m: Manifest, profile: ServeProfile) -> int:
+    """How many consecutive host ports from the serve's port it publishes. A co-host profile's
+    member ports can leave gaps (members 0 and 2, then the status port), so a free-port walk
+    must check the whole range, not just as many ports as are published."""
+    ports = published_ports(m, profile.model_copy(update={"port": DEFAULT_PORT}))
+    return max(ports) - DEFAULT_PORT + 1
 
 
 def _b(value: bool) -> str:
@@ -140,6 +161,8 @@ MIN_DOCKER_MAJOR = 25
 HUGEPAGES_MOUNT = "/dev/hugepages-1G"
 
 TT_DEVICE = "/dev/tenstorrent"
+#: sysfs class of the KMD; each ``tenstorrent!N`` entry has the chip's board ``tt_serial``.
+TT_SYS_CLASS = "/sys/class/tenstorrent"
 
 
 @dataclass(frozen=True)
@@ -495,7 +518,13 @@ def _host_claimed_devices(proc_root: Path = Path("/proc")) -> Set[int]:
 
 def _claimed_devices(all_ids: Sequence[int]) -> Optional[Set[int]]:
     """Chip ids already claimed by ANY running container or host process, or None on a scan
-    failure.
+    failure (see ``_container_claimed_devices``)."""
+    claimed = _container_claimed_devices(all_ids)
+    return None if claimed is None else claimed | _host_claimed_devices()
+
+
+def _container_claimed_devices(all_ids: Sequence[int]) -> Optional[Set[int]]:
+    """Chip ids already claimed by ANY running container, or None on a scan failure.
 
     Host-wide by design, not scoped to ``label={LABEL}``: the UMD lock this whole scheme
     protects against is shared through ``--ipc host`` regardless of who launched the other
@@ -511,7 +540,7 @@ def _claimed_devices(all_ids: Sequence[int]) -> Optional[Set[int]]:
             return None
         ids = ps.stdout.split()
         if not ids:
-            return _host_claimed_devices()
+            return set()
         inspected = _run(["docker", "inspect", *ids], capture_output=True, text=True)
         if inspected.returncode != 0:
             return None
@@ -530,7 +559,7 @@ def _claimed_devices(all_ids: Sequence[int]) -> Optional[Set[int]]:
     for info in containers:
         claimed |= _claimed_from_container(
             info, all_ids, host_ipc=_shares_host_ipc(info, by_id))
-    return claimed | _host_claimed_devices()
+    return claimed
 
 
 def all_device_ids(dev_root: Optional[Path] = None) -> List[int]:
@@ -547,8 +576,59 @@ def all_device_ids(dev_root: Optional[Path] = None) -> List[int]:
         raise DeviceScanUnavailable(f"could not list {root}: {e}") from e
 
 
-def pick_free_devices(count: int, *, dev_root: Optional[Path] = None) -> List[int]:
-    """The lowest ``count`` chip indices not already claimed by any running container.
+def chip_boards(sys_root: Optional[Path] = None) -> Dict[int, str]:
+    """Chip id -> board serial from sysfs (both chips of a P300 share one); {} when unreadable."""
+    root = sys_root or Path(TT_SYS_CLASS)
+    boards: Dict[int, str] = {}
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return boards
+    for entry in entries:
+        m = re.fullmatch(r"tenstorrent!(\d+)", entry.name)
+        if not m:
+            continue
+        try:
+            serial = (entry / "tt_serial").read_text().strip()
+        except OSError:
+            continue
+        if serial:
+            boards[int(m.group(1))] = serial
+    return boards
+
+
+def _choose_chips(free: Sequence[int], count: int, boards: Dict[int, str]) -> Optional[List[int]]:
+    """Pick ``count`` of the ``free`` chips: whole boards for a multi-chip mesh, and a chip
+    from an already part-used board for a smaller one. None when no whole boards are left."""
+    members: Dict[str, List[int]] = {}
+    for chip, serial in boards.items():
+        members.setdefault(serial, []).append(chip)
+    sizes = {len(m) for m in members.values()}
+    if not boards or not set(free) <= set(boards) or len(sizes) != 1:
+        return sorted(free)[:count]
+    size = sizes.pop()
+    if count >= size > 1 and count % size == 0:
+        whole = sorted((sorted(m) for m in members.values() if set(m) <= set(free)), key=min)
+        if len(whole) < count // size:
+            return None
+        return sorted(c for m in whole[:count // size] for c in m)
+    # Fewer chips than a board: fill boards that are already partly in use first.
+    free_on_board = {s: sum(c in free for c in m) for s, m in members.items()}
+    return sorted(sorted(free), key=lambda c: (free_on_board[boards[c]], c))[:count]
+
+
+def free_hugepages_1g(sys_root: Path = Path("/sys/kernel/mm/hugepages/hugepages-1048576kB")) -> Optional[int]:
+    """Free 1G hugepages (UMD maps one per opened chip), or None when the pool cannot be read."""
+    try:
+        return int((sys_root / "free_hugepages").read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def pick_free_devices(count: int, *, dev_root: Optional[Path] = None,
+                      sys_root: Optional[Path] = None) -> List[int]:
+    """``count`` chip indices not already claimed by any running container, chosen by
+    ``_choose_chips``: whole boards for a multi-chip mesh, else the lowest free ids.
 
     Ascending and deterministic: the common, uncontended case always lands on the same low
     indices, which matches what a model's own hardcoded env (if any) is likely to assume --
@@ -580,7 +660,14 @@ def pick_free_devices(count: int, *, dev_root: Optional[Path] = None) -> List[in
             f"(chip(s) {', '.join(map(str, sorted(claimed))) or 'none'} in use); "
             f"this profile needs {count}"
         )
-    return free[:count]
+    chosen = _choose_chips(free, count, chip_boards(sys_root))
+    if chosen is None:
+        raise ContainerError(
+            f"chip(s) {', '.join(map(str, free))} are free but do not make up {count} chip(s) "
+            "on whole boards, which a multi-chip mesh needs; stop the serve that shares a "
+            "board with them, or pin chips with --device-id"
+        )
+    return chosen
 
 
 def ensure_devices_free(device_ids: Sequence[int], *,
@@ -630,10 +717,41 @@ def image_ref(m: Manifest) -> str:
     return image.pull_ref or image.tag
 
 
-def container_name(m: Manifest, profile: ServeProfile) -> str:
-    """One running container per (model, profile) — so two profiles of the same model
-    are distinguishable in ``docker ps`` and stoppable independently."""
-    return f"tt-model-{m.name}-{profile.name}"
+def check_instance_name(instance: str) -> None:
+    """Refuse an instance name docker or a hostname-style label would choke on."""
+    if not _INSTANCE_RE.match(instance):
+        raise ContainerError(
+            f"instance name {instance!r}: use 1-32 lowercase letters, digits and dashes, "
+            "starting with a letter or digit"
+        )
+
+
+def container_name(m: Manifest, profile: ServeProfile, instance: Optional[str] = None) -> str:
+    """One container per (model, profile, instance); the ``.`` keeps an instance from
+    colliding with a dash-named profile."""
+    base = f"tt-model-{m.name}-{profile.name}"
+    return f"{base}.{instance}" if instance else base
+
+
+def labelled_containers(*, model: Optional[str] = None, instance: Optional[str] = None,
+                        all_states: bool = False) -> List[Dict[str, str]]:
+    """tt-model containers (running only, unless ``all_states``) with the labels that say
+    which model, profile, instance, port and chips each one is."""
+    labels = {"model": LABEL, "profile": f"{LABEL}.profile", "instance": INSTANCE_LABEL,
+              "port": f"{DESCRIPTOR_LABEL_NS}.port", "devices": DEVICES_LABEL}
+    fmt = "\t".join(["{{.Names}}", "{{.Status}}"]
+                    + [f'{{{{.Label "{v}"}}}}' for v in labels.values()])
+    argv = ["docker", "ps", "--filter", f"label={LABEL}={model}" if model else f"label={LABEL}"]
+    if instance:
+        argv += ["--filter", f"label={INSTANCE_LABEL}={instance}"]
+    if all_states:
+        argv.append("--all")
+    rows = []
+    for line in run_or_empty(argv + ["--format", fmt]).splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 + len(labels):
+            rows.append(dict(zip(["name", "status", *labels], parts)))
+    return rows
 
 
 def hf_home() -> Path:
@@ -741,6 +859,7 @@ def compose_run(
     hub_cache_dir: Optional[Path] = None,
     include_hf_token: Optional[bool] = None,
     rootless: bool = False,
+    instance: Optional[str] = None,
 ) -> List[str]:
     """The full ``docker run`` argv for one serve profile.
 
@@ -779,12 +898,14 @@ def compose_run(
     # Bind-mount sources must exist before `docker run`, or the daemon creates them as
     # ROOT and the container (running as the host user) cannot write them.
     cmd += [
-        "--name", container_name(m, profile),
+        "--name", container_name(m, profile, instance),
         # write as the host user: see `container_user`
         "--user", container_user(rootless=rootless),
         "--label", f"{LABEL}={m.name}",
         "--label", f"{LABEL}.profile={profile.name}",
     ]
+    if instance:
+        cmd += ["--label", f"{INSTANCE_LABEL}={instance}"]
     # Descriptive labels so a UI can read what this package is instead of guessing (issue #140).
     for k, v in descriptor_labels(m, profile, port).items():
         cmd += ["--label", f"{k}={v}"]
@@ -812,8 +933,9 @@ def compose_run(
         # is lost to `docker rm` on every stop — cold on EVERY boot, not just the first.
         "--volume", f"{tensors}:/tensor-cache",
         "--env", "TT_CACHE_PATH=/tensor-cache",
-        "--publish", f"{port}:{port}",
     ]
+    for p in published_ports(m, profile):
+        cmd += ["--publish", f"{p}:{p}"]
     # HF_HOME=/hf makes the container resolve its hub cache to /hf/hub, which is already
     # inside the mount above -- so in the default and HF_HOME-only setups there is nothing
     # more to do. Only when HF_HUB_CACHE points OUTSIDE HF_HOME does the container need a
@@ -899,18 +1021,20 @@ def port_is_free(port: int) -> bool:
     return True
 
 
-def pick_free_port(preferred: int, *, attempts: int = 100) -> int:
-    """First free port at or above ``preferred``.
+def pick_free_port(preferred: int, *, attempts: int = 100, span: int = 1) -> int:
+    """First port at or above ``preferred`` with ``span`` free ports from it (a co-host group
+    serves one port per member).
 
     The Next.js behavior: 20000 busy → try 20001, 20002, ... rather than failing with
     "port is already allocated" and making the user pick one by hand.
     """
-    for port in range(preferred, min(preferred + attempts, 65536)):
-        if port_is_free(port):
+    last = min(preferred + attempts, 65536 - span + 1) - 1
+    for port in range(preferred, last + 1):
+        if all(port_is_free(port + i) for i in range(span)):
             return port
+    what = "free port" if span == 1 else f"run of {span} free ports"
     raise ContainerError(
-        f"no free port found in {preferred}-{min(preferred + attempts, 65536) - 1}; "
-        f"pass one explicitly with --port"
+        f"no {what} found in {preferred}-{last + span - 1}; pass one explicitly with --port"
     )
 
 
@@ -1056,10 +1180,17 @@ class StopOutcome:
     - ``"skipped"``    — dirty, but another container has since claimed these chips, so the
       reset was deliberately NOT run (it would have wiped that live sibling's mesh). This
       container's mesh is still dirty; the remedy is to stop the sibling first, or reboot.
+
+    ``also_reset`` lists this host's other chips the reset covered too, because nothing held
+    them; ``left_out`` the ones it did not, because something holds them or that could not be
+    ruled out. A later mesh spanning a left-out chip and a reset one can fail to bring up its
+    fabric until every chip is reset.
     """
 
     clean: bool
     reset: str = "not_needed"
+    left_out: Tuple[int, ...] = ()
+    also_reset: Tuple[int, ...] = ()
 
     def __bool__(self) -> bool:  # ergonomic: `if stop(...)` still means "was it clean?"
         return self.clean
@@ -1129,9 +1260,133 @@ def stop(name: str, image: Optional[str] = None) -> StopOutcome:
     taken = _claimed_devices(device_ids) if device_ids else None
     if taken and set(device_ids) & taken:
         return StopOutcome(False, "skipped")
+    # A reset of only these chips can leave the fabric to the host's other chips stale, so a
+    # later mesh spanning both fails to come up. The other chips join the reset when nothing
+    # holds them (see ``chips_in_use``); the rest are reported for the caller to warn about.
+    others = _left_out(device_ids)
+    in_use = chips_in_use(others) if others else {}
+    also = tuple(c for c in others if c not in in_use)
+    scope = None if device_ids is None else sorted({*device_ids, *also})
     # reset_mesh's bool is the whole fix for #107: a nonzero/timed-out tt-smi means the mesh
     # is still dirty, and the caller must say "reboot", not "a reset was attempted".
-    return StopOutcome(False, "ran" if reset_mesh(image, device_ids=device_ids) else "failed")
+    reset = "ran" if reset_mesh(image, device_ids=scope) else "failed"
+    return StopOutcome(False, reset, tuple(in_use), also)
+
+
+def _left_out(device_ids: Optional[Sequence[int]]) -> Tuple[int, ...]:
+    """The host's chips outside a scoped reset (none for a whole-directory reset)."""
+    if device_ids is None:
+        return ()
+    try:
+        return tuple(i for i in all_device_ids() if i not in device_ids)
+    except DeviceScanUnavailable:
+        return ()
+
+
+#: UMD's per-chip lock, a process-shared robust pthread mutex. glibc keeps the holder's thread
+#: id in the low 30 bits of the mutex's first word and the kernel clears them when the holder
+#: dies, so non-zero bits mean a live process runs a device on that chip. Read, never taken.
+UMD_CHIP_LOCK = "/dev/shm/TT_UMD_LOCK.CHIP_IN_USE_{}_PCIe"
+_FUTEX_TID_MASK = 0x3FFFFFFF
+
+#: Tools that open a chip without UMD's lock, doing something a reset must not cut short.
+_RESET_TOOLS = ("tt-smi", "tt-flash")
+
+#: Run as root: one line per open tt device on the host, "<pid> <major>:<minor> <lock word>
+#: <comm>". The lock word is read from the process's OWN /dev/shm (a container with a private
+#: ipc namespace has its own), keyed by the chip number as that process sees it.
+_HOLDER_SCAN = r"""
+for fd in $(find /proc/[0-9]*/fd -mindepth 1 -maxdepth 1 -lname '/dev/tenstorrent/*' 2>/dev/null); do
+  pid=${fd#/proc/}; pid=${pid%%/*}
+  node=$(readlink "$fd") || continue
+  dev=$(stat -L -c '%t:%T' "$fd" 2>/dev/null) || continue
+  word=$(od -An -tx4 -N4 "/proc/$pid/root/dev/shm/TT_UMD_LOCK.CHIP_IN_USE_${node##*/}_PCIe" 2>/dev/null)
+  echo "$pid $dev ${word:-0} $(cat "/proc/$pid/comm" 2>/dev/null)"
+done
+exit 0
+"""
+
+
+def _device_holders() -> Optional[List[Tuple[int, int, int, str]]]:
+    """Every process with a tt device open, as (pid, device number, its UMD lock word, comm).
+
+    None unless the scan could read every process's fds: as root, or through passwordless
+    ``sudo -n``. A plain user cannot read root's or another user's /proc/<pid>/fd, and that is
+    exactly where another user's server shows up (under rootless docker it is invisible to
+    ``docker inspect`` too).
+    """
+    argv = ["sh", "-c", _HOLDER_SCAN]
+    if os.geteuid() != 0:
+        argv = ["sudo", "-n", *argv]
+    try:
+        out = _run(argv, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    holders = []
+    try:
+        for line in out.stdout.splitlines():
+            pid, dev, word, *comm = line.split(maxsplit=3)
+            major, minor = (int(x, 16) for x in dev.split(":"))
+            holders.append((int(pid), os.makedev(major, minor), int(word, 16), "".join(comm)))
+    except ValueError:  # a scan it cannot read is not a full scan; never fail the stop over it
+        return None
+    return holders
+
+
+def _host_lock_word(chip: int) -> Optional[int]:
+    """The chip's UMD lock word in this host's /dev/shm: 0 if no UMD ever locked it since boot,
+    None if it cannot be read."""
+    try:
+        raw = Path(UMD_CHIP_LOCK.format(chip)).read_bytes()[:4]
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+    return int.from_bytes(raw, "little") if len(raw) == 4 else None
+
+
+def _device_number(chip: int) -> Optional[int]:
+    """The chip node's device number, which names it the same way inside every container."""
+    try:
+        return os.stat(f"{TT_DEVICE}/{chip}").st_rdev
+    except OSError:
+        return None
+
+
+def chips_in_use(chips: Sequence[int]) -> Dict[int, str]:
+    """Which of ``chips`` something may still hold, each with the reason; the others are free.
+
+    A chip is free only when every check clears it: no running container claims it (the same
+    rules as the picker), a scan of EVERY process's fds (root or ``sudo -n``) finds none that
+    has it open while holding UMD's lock for it (in that process's own /dev/shm) or while
+    being tt-smi/tt-flash, and its lock in this host's /dev/shm has no live holder. A process
+    that only has the node open without the lock (a telemetry daemon) does not run a device
+    there. Anything a check cannot read counts as held: another user's chip can look free to
+    docker and to an unprivileged /proc scan, and resetting it would wipe their live mesh.
+    """
+    claimed = _container_claimed_devices(all_device_ids())
+    holders = _device_holders()
+    busy: Dict[int, str] = {}
+    for chip in chips:
+        word, rdev = _host_lock_word(chip), _device_number(chip)
+        if claimed is None:
+            busy[chip] = "docker could not be asked"
+        elif chip in claimed:
+            busy[chip] = "a container claims it"
+        elif holders is None:
+            busy[chip] = "not every process could be checked (needs root or passwordless sudo)"
+        elif rdev is None:
+            busy[chip] = "its device node could not be read"
+        elif word is None or word & _FUTEX_TID_MASK:
+            busy[chip] = "a process holds its UMD lock"
+        else:
+            for pid, dev, held, comm in holders:
+                if dev == rdev and (held & _FUTEX_TID_MASK or comm.startswith(_RESET_TOOLS)):
+                    busy[chip] = f"process {pid} ({comm}) is using it"
+                    break
+    return busy
 
 
 def compose_reset_mesh(image: str, *, device_ids: Optional[Sequence[int]] = None) -> List[str]:
