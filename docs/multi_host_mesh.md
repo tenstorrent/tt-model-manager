@@ -116,57 +116,62 @@ The launch contract above gets the ranks running; it does not make a per-step mo
 across hosts. A bundle whose serving loop steps the device once per iteration (a diffusion
 denoise loop, any iterative sampler) must also obey the rules below. They were found the hard way
 during the MOSS-Image cross-host bring-up (a pure-`ttnn` text-to-image DiT run on two Blackhole
-hosts, `node4`+`node5`, `1x4` `FABRIC_1D`, a 2+2 split). Each is a real failure that single-host
+hosts, host A and host B, `1x4` `FABRIC_1D`, a 2+2 split). Each is a real failure that single-host
 testing cannot surface.
 
-**a) Drain the device→host readback DMA before reusing the source.**
-`ttnn.execute_trace(..., blocking=True)` blocks on the **compute**, not on the `ttnn.to_torch`
-readback DMA that follows it. In a per-step loop, if a rank consumes that host buffer — or lets the
-next `execute_trace` overwrite the source tensor — before the DMA has drained, it corrupts the host
-heap. The bug is nasty in three ways: it is **rank-asymmetric** (the send-first rank trips; a
-recv-first rank is incidentally safe, so the job fails on one host and not the other), it is
-**memcheck-blind** (the clobber is a device DMA, not a CPU instruction, so tools that watch CPU
-writes see nothing), and it is **deterministic under a hardened malloc** (which is how it was
-pinned). Fix it one of two ways:
+**a) Re-align the ranks before every traced step.**
+A blocking `ttnn.to_torch` already waits for its readback, so the host tensor is safe to use when
+it returns. The hazard is between steps: per-step host work (refreshing inputs, the gather, CFG)
+lets the ranks drift apart, and the next `execute_trace` then runs its cross-host collectives with
+the ranks out of step. In the MOSS bring-up this failed on one host and not the other, and only
+showed up reliably under a hardened malloc. Fix it one of two ways:
 
-- Call `ttnn.synchronize_device(mesh)` **immediately after** the per-step readback, or
-- keep the loop state **on device** and gather to host **once** after the loop — which also deletes
-  the per-step cross-host barrier that otherwise dominates latency.
+- Before each `execute_trace`, call `ttnn.synchronize_device(mesh)` and then
+  `ttnn.distributed_context_barrier()`. This is what MOSS runs. On tt-metal v0.81
+  `synchronize_device` already ends with a barrier across the mesh's hosts, so the second call
+  may be redundant there.
+- Or keep the loop state **on device** and gather to host **once** after the loop. The ranks
+  still need the same rendezvous each step, but no data moves, which removes the per-step gather
+  that otherwise dominates latency.
 
-Make the drain **unconditional**. It is cheap on a single host and required on multiple hosts; do
-not branch it on host count, or single-host testing will keep passing while the multi-host run
-corrupts memory.
+The single-rank path needs no rendezvous (see (b)), so single-host testing never runs this code.
+Test the multi-rank path on two hosts before you ship it.
 
 **b) Branch single- vs multi-host on rank count, not mesh shape.**
-Select the path on the MPI world size / distributed-context rank count, **not** on the mesh shape:
-a `1x4` may be one host or a 2+2 split, so the shape tells you nothing about how many processes are
-in the job. One rank → no MPI exchange and no barrier. More than one rank → the per-step
-cross-host exchange plus `ttnn.distributed_context_barrier`.
+Select the path on the distributed-context rank count (`ttnn.distributed_context_get_size()`),
+**not** on the mesh shape: a `1x4` may be one host or a 2+2 split, so the shape tells you nothing
+about how many processes are in the job. One rank → no MPI exchange and no barrier. More than one
+rank → the per-step cross-host exchange plus a barrier (`ttnn.synchronize_device` already ends
+with one across the mesh's hosts).
 
 **c) Operational notes for bringing the hosts up.**
 These belong with the deployment steps in section 4 — they are how an operator makes a multi-host
 serve start cleanly and stay honest:
 
-- **Reset with a fabric-clean reset, not a warm `tt-smi -r`.** A warm reset can leave stale device
-  discovery that surfaces, on a marginal cross-host link, as `unordered_map::at` thrown from
-  `set_fabric_config` / `open_mesh_device`. Reset the participating hosts clean.
-- **Wrap mesh-open in a reset+retry loop, and count link-train retries separately from run
-  failures.** A failed open fails cleanly and immediately and never corrupts a run, so retrying it
-  is safe; keeping its count distinct keeps a flaky link from looking like a flaky model.
-- **Forward `PYTHONPATH` to the MPI children (`-x PYTHONPATH`), and do not launch with `python
-  -I`.** Isolated mode strips `PYTHONPATH`, which makes the bundle's `extra_code/` imports fail on
+- **Reset by rebooting every participating host, then make `open_mesh_device` the first fabric
+  operation of the process.** `tt-smi -r` does not reliably retrain a cross-host link: it can leave
+  stale device discovery that surfaces, on a marginal link, as `unordered_map::at` thrown from
+  `set_fabric_config` / `open_mesh_device`. In testing, a warm reboot did not always
+  retrain it either.
+- **If mesh-open fails, stop the job on every host and relaunch; do not retry in-process.** A
+  cross-host open can time out in `Fabric Router Sync` and wedge the MPI job instead of failing
+  cleanly, so put an outer timeout on the launch. Count link-train failures separately from run
+  failures so a flaky link does not look like a flaky model.
+- **Make sure `PYTHONPATH` reaches every rank, and do not launch with `python -I`.** `tt-run`
+  already forwards `PYTHONPATH` to each rank; a hand-rolled `mpirun` needs `-x PYTHONPATH`.
+  Isolated mode strips `PYTHONPATH`, which makes the bundle's `extra_code/` imports fail on
   every rank.
 - **Require an identical absolute install path and the same Unix user on every host.** MPI launches
   the same path remotely; a mismatch launches nothing. (This is the deployment requirement in
   section 4, restated as a hard precondition.)
-- **Leave `num_links=1`.** The per-step cross-host exchange is sync/rendezvous-bound, not
-  bandwidth-bound, so more links buy nothing and a higher count can wedge the fabric. Keep the loop
-  traced and on device instead.
+- **Use `num_links=1` for the small per-step exchange.** It is sync/rendezvous-bound, not
+  bandwidth-bound, so more links buy nothing there; large, bandwidth-bound gathers can use more
+  (`num_links=2` worked cross-host for `all_gather_async`). Keep the loop traced and on device.
 
 > **Source.** These rules are the model-side findings from the MOSS-Image cross-host RCA — a
-> pure-`ttnn` DiT brought up multi-host on `node4`+`node5` under `FABRIC_1D`. The root cause was
-> the readback-DMA-vs-reuse heap corruption in (a); the rest are the operational rules that made a
-> repeatable two-host run possible.
+> pure-`ttnn` DiT brought up multi-host on host A and host B under `FABRIC_1D`. The main failure
+> was the rank drift in (a); the rest are the operational rules that made a repeatable two-host
+> run possible.
 
 ## 6. Sequenced slices
 
