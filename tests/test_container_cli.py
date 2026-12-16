@@ -698,15 +698,60 @@ def test_serve_walks_the_boot_landmarks_and_ends_on_a_ready_card(tmp_path, monke
     assert "kv_cache_utils.py" not in out, "a raw log line reached the terminal"
 
 
-def test_ready_card_suggests_a_curl_that_actually_parses(capsys):
-    """`tt-model curl` takes a prompt, not a package id. The card used to print
-    `tt-model curl org/x "hello"`, which fails with "unexpected argument: hello"
+def test_ready_card_suggests_a_check_that_actually_parses(capsys):
+    """`tt-model check` takes a prompt, not a package id. The card used to print
+    `tt-model check org/x "hello"`, which fails with "unexpected argument: hello"
     the moment a user pastes it."""
     console.console.print(container_cli._ready_card("org/x", "http://127.0.0.1:8000", "org/x"))
     out = capsys.readouterr().out
-    assert 'tt-model curl "hello"' in out
-    assert 'tt-model curl org/x' not in out
+    assert 'tt-model check "hello"' in out
+    assert 'tt-model check org/x' not in out
     assert "tt-model stop org/x" in out  # the target still belongs on stop/logs
+
+
+def _dit_wire(tmp_path: Path) -> Path:
+    """A `kind: tt-dit-server` wire manifest — a model served by its own ASGI app."""
+    from test_tt_dit_server_kind import DIT_BASE
+
+    m = ContainerManifest.model_validate(json.loads(json.dumps(DIT_BASE)))
+    m.validate_semantics()
+    wire = m.to_wire(image_tag="tt-model/my-diffusion-model:abc123",
+                     tt_metal_version="0.72.1", tt_kernel_version="0.1.0")
+    path = tmp_path / "tt_kernel_manifest.json"
+    path.write_text(wire.to_json())
+    return path
+
+
+def test_a_non_chat_package_is_not_offered_a_chat_prompt(tmp_path, monkeypatch, capsys):
+    """A tt-dit-server has no /v1/chat/completions, so the card must not end on
+    `tt-model check "hello"`. Point at the package's own routes instead."""
+    monkeypatch.setattr(container, "running", lambda name=None: [])
+    monkeypatch.setattr(container, "run_checked", lambda argv, **kw: None)
+    monkeypatch.setattr(container, "ensure_mount_sources", lambda m: None)
+    monkeypatch.setattr(container, "port_is_free", lambda p: True)
+    container_cli.serve_container(
+        Manifest.from_json(_dit_wire(tmp_path).read_text()), target="you/my-diffusion-model"
+    )
+    out = capsys.readouterr().out
+    assert "you/my-diffusion-model ready" in out
+    assert "tt-model check" not in out
+    assert "https://huggingface.co/you/my-diffusion-model" in out
+    # The rows that are true for every kind stay.
+    assert "/v1/models" in out and "/v1/health" in out
+
+
+def test_a_chat_package_still_gets_the_check_row(tmp_path, monkeypatch, capsys):
+    """The guard for the test above: the vLLM kinds are unchanged."""
+    monkeypatch.setattr(container, "running", lambda name=None: [])
+    monkeypatch.setattr(container, "run_checked", lambda argv, **kw: None)
+    monkeypatch.setattr(container, "ensure_mount_sources", lambda m: None)
+    monkeypatch.setattr(container, "port_is_free", lambda p: True)
+    container_cli.serve_container(_manifest(tmp_path), target="org/x")
+    out = capsys.readouterr().out
+    assert 'tt-model check "hello"' in out
+    # No routes row: a chat server's routes are the OpenAI ones, not a card to go read.
+    # Scoped to this package -- an unrelated Hub URL (the weights warning) is not the card.
+    assert "huggingface.co/org/x" not in out
 
 
 # ------------------------------------------------------------------ stop
@@ -726,6 +771,29 @@ def _stub_stop(monkeypatch, reset):
     monkeypatch.setattr(container, "is_running", lambda name: True)
     monkeypatch.setattr(container, "stop",
                         lambda name, image=None: container.StopOutcome(False, reset))
+
+
+def test_a_scoped_reset_warns_that_a_mesh_spanning_the_chips_it_left_out_can_fail(
+        tmp_path, monkeypatch, capsys):
+    """On a QuietBox 2, after a dirty stop reset only chips 2,3, the next 4-chip mesh failed to
+    bring up its fabric (once a hang, once a router-sync timeout) until every chip was reset."""
+    monkeypatch.setattr(container, "is_running", lambda name: True)
+    monkeypatch.setattr(container, "stop",
+                        lambda name, image=None: container.StopOutcome(False, "ran", (0, 1)))
+    container_cli.stop_container(_manifest(tmp_path))
+    out = " ".join(capsys.readouterr().out.split())
+    assert "chip(s) 0, 1 were not reset" in out
+    assert "reset every chip" in out
+
+
+def test_a_widened_reset_names_the_chips_it_also_reset(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(container, "is_running", lambda name: True)
+    monkeypatch.setattr(container, "stop", lambda name, image=None: container.StopOutcome(
+        False, "ran", (1,), (0,)))
+    container_cli.stop_container(_manifest(tmp_path))
+    out = " ".join(capsys.readouterr().out.split())
+    assert "also reset chip(s) 0: nothing holds them" in out
+    assert "chip(s) 1 were not reset" in out
 
 
 def test_a_reset_that_ran_is_reported_without_promising_the_next_boot_is_safe(
@@ -1009,6 +1077,8 @@ def test_push_takes_the_repo_from_the_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(container_cli, "push_container",
                         lambda d, m, r: calls.update(dir=d, repo=r))
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     res = runner.invoke(cli.app, ["push", str(_staged(tmp_path, repo="raahem/qwen"))])
     assert res.exit_code == 0, res.output
     assert calls["repo"] == "raahem/qwen"
@@ -1019,6 +1089,8 @@ def test_an_explicit_repo_overrides_the_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(container_cli, "push_container",
                         lambda d, m, r: calls.update(repo=r))
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     res = runner.invoke(cli.app, ["push", str(_staged(tmp_path)), "--repo", "other/name"])
     assert res.exit_code == 0, res.output
     assert calls["repo"] == "other/name"
@@ -1030,6 +1102,8 @@ def test_visibility_is_still_tri_state_for_a_container_push(tmp_path, monkeypatc
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_ensure_repo",
                         lambda repo_id, private, **k: seen.update(private=private))
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     runner.invoke(cli.app, ["push", str(_staged(tmp_path))])
     assert seen["private"] is None            # said nothing -> change nothing
     runner.invoke(cli.app, ["push", str(_staged(tmp_path)), "--private"])
@@ -1043,6 +1117,8 @@ def test_publish_lists_a_container_package_after_the_upload(tmp_path, monkeypatc
     monkeypatch.setattr(container_cli, "push_container",
                         lambda *a, **k: order.append("upload"))
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: order.append(("list", repo_id, listed)))
 
@@ -1058,6 +1134,7 @@ def test_a_container_push_without_publish_lists_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
     monkeypatch.setattr(hub, "is_listed", lambda r: False)   # not previously listed
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: calls.append(repo_id))
 
@@ -1074,6 +1151,7 @@ def test_a_plain_push_preserves_an_existing_catalog_listing(tmp_path, monkeypatc
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
     monkeypatch.setattr(hub, "is_listed", lambda r: True)    # already in the catalog
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: calls.append((repo_id, listed)))
 
@@ -1091,6 +1169,7 @@ def test_push_private_on_a_listed_repo_delists_it_not_restores(tmp_path, monkeyp
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)     # flips to private
     monkeypatch.setattr(hub, "is_listed", lambda r: True)             # was listed (public)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: calls.append((repo_id, listed)))
 
@@ -1140,6 +1219,8 @@ def test_publish_alone_implies_public_and_lists(tmp_path, monkeypatch):
                         lambda *a, **k: seen["order"].append("upload"))
     monkeypatch.setattr(cli, "_ensure_repo",
                         lambda repo_id, private: seen.update(ensure_private=private))
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: seen["order"].append(("list", repo_id, listed)))
 
@@ -1154,6 +1235,8 @@ def test_a_failed_listing_does_not_read_as_a_failed_push(tmp_path, monkeypatch):
     """The image is already on the Hub; report the leftover step, do not fail the push."""
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
 
     def boom(repo_id, listed):
         raise RuntimeError("hub said no")
@@ -3039,6 +3122,7 @@ def _push_hub(monkeypatch, *, listed):
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: order.append("upload"))
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: order.append("create"))
     monkeypatch.setattr(hub, "is_listed", lambda r: listed)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: order.append(("list", listed)))
     return order

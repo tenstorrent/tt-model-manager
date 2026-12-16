@@ -115,7 +115,7 @@ Fields, from `src/tt_kernel/container_manifest.py`:
 | `default_profile` | required when more than one profile is declared — the author decides the default, not the consumer's luck. |
 | `verify` | build-time Python assertions run **inside the finished image**, on top of the launcher's own import checks. |
 | `image` | where the built image is published: `registry: hf` (default) or a real registry namespace. |
-| `card` | the model-card text the tool cannot derive, each field rendered in a fixed place the renderer owns. In card order: `attribution` (a block quote under the title, crediting the model the package serves), `description` (the lede: size, architecture, what it does — the hardware sentence is generated after it), `intended_use` (*Intended use*), `prerequisites` (extra bullets under the generated *Prerequisites*, which already list the tt CLI, Docker and the board), `quickstart` (appended under the generated `tt serve` command), `usage` (appended under *Capabilities*, after the derived endpoint text — where a non-OpenAI server documents its request shapes), `performance` and `limitations` (both always rendered — an italic "not provided" placeholder when empty, and both required for a catalog listing: see [publishing.md](publishing.md)), `licensing`, `related`. `performance` opens with an eval table (each accuracy or eval result beside the reference model's figure); for an LLM it then carries a speed table with one row per serving profile and the columns profile, ISL, OSL, concurrency, N, TTFT, prefill and decode tok/s/u, and E2EL; `package` warns when one is missing. The retired keys `architecture`, `status`, `out_of_scope_use` and `risks` still load for one release, folded into `description` or `limitations` with a warning. Frontmatter, under the Hub's own keys: `license` (`{id, name, link}` — `id` must be a lowercase Hub licence identifier or `other`; `name` and `link` are emitted **only** beside `id: other`, which is the case the Hub documents them for, and ignored otherwise), `pipeline_tag` (defaults to `text-generation` for the vLLM kinds), `base_model` (defaults to the weights repo). Bundles already published pick up the template on their next `tt-model package --container`; nothing rewrites a live card. The annotated block is in [`examples/container-example.yaml`](../examples/container-example.yaml). |
+| `card` | the model-card text the tool cannot derive, each field rendered in a fixed place the renderer owns. In card order: `attribution` (a block quote under the title, crediting the model the package serves), `description` (the lede: size, architecture, what it does — the hardware sentence is generated after it), `intended_use` (*Intended use*), `prerequisites` (extra bullets under the generated *Prerequisites*, which already list the tt CLI, Docker and the board), `quickstart` (appended under the generated `tt serve` command), `usage` (appended under *Capabilities*, after the derived endpoint text — where a non-OpenAI server documents its request shapes), `performance` and `limitations` (both always rendered — an italic "not provided" placeholder when empty, and both required for a catalog listing: see [publishing.md](publishing.md)), `licensing`, `related`. `performance` opens with an eval table (each accuracy or eval result beside the reference model's figure); for an LLM it then carries a speed table with one row per serving profile and the columns profile, ISL, OSL, concurrency, N, TTFT, prefill and decode tok/s/u, and E2EL; `package` warns when one is missing. The retired keys `architecture`, `status`, `out_of_scope_use` and `risks` still load for one release, folded into `description` or `limitations` with a warning. Frontmatter, under the Hub's own keys: `license` (`{id, name, link}` — `id` must be a lowercase Hub licence identifier or `other`; `name` and `link` are emitted **only** beside `id: other`, which is the case the Hub documents them for, and ignored otherwise), `pipeline_tag` (defaults to `text-generation` for the vLLM kinds), `base_model` (defaults to the weights repo), `summary` (optional <= 80-char one-line blurb written to `tt_model_summary` and shown next to the repo name in `tt-model search`). Bundles already published pick up the template on their next `tt-model package --container`; nothing rewrites a live card. The annotated block is in [`examples/container-example.yaml`](../examples/container-example.yaml). |
 
 `max_num_seqs` and `block_size` are **required after profile merge** — the TT backend
 rejects vLLM's own defaults. `mesh_device` must be a value from the plugin's closed
@@ -172,6 +172,19 @@ publishing `device_count: 1` with nothing said. Box names (`QB2`, `T3K`, `TG`) b
   install — no engine and no default HTTP stack are installed), and `lock`. Like
   `tt-dit-server`, it needs only `hardware` and `mesh_device`; the validated serving
   knobs go in `serve.args`, which merge per profile.
+
+- **`cohost`** — several models served from ONE process that owns the chips, each member
+  on its own port (`serve.port` + the member's `port_offset`). Only one process can open a
+  chip, so models that must share chips have to share a process; the runtime that does
+  this is the separate [tt-cohost](https://github.com/jashansinghTT/tt-cohost) package. Its
+  `runtime:` wants `members` (each: `name`, `kind: vllm|app`, `model`, `port_offset`,
+  optional `args`, `env`, `kv_tokens`, `app`, and `preload`, a `module:function` the host
+  calls before that member's model is built), `base_image` (the package image every member
+  runs in) and `tt_cohost` (`{repo, ref}`, pinned to a sha at package time). Optional:
+  `tt_config` (the device settings the one mesh opens with), `packages` and `code`
+  (`[{root, paths}]`). Every serve profile serves all the members. `tt-model package` builds
+  it FROM `base_image` with no tt-metal build, so this kind takes no `source:` block. See
+  [cohost.md](cohost.md).
 
 ### Example
 
@@ -348,7 +361,7 @@ landmarks parsed out of the container log — never the log itself:
 A percentage appears only where the log states a real total (weight shards, per-layer KV
 allocation); everything else shows its running time. When the server reports ready the list
 is erased and replaced by one `✓ you/my-model ready  4m 12s` line and a card with the
-endpoint, a `tt-model curl` example, and the `logs`/`stop` hints. A boot that fails leaves
+endpoint, a `tt-model check` example, and the `logs`/`stop` hints. A boot that fails leaves
 the list in place, marks the step it died in, and renders a diagnosis card (the cause,
 one log line of evidence, what to try) instead of dumping the log. `-v` keeps every row;
 a piped run prints each row once with no escape codes. Pass `--detach` to return as soon
@@ -381,6 +394,15 @@ run on a build host; a later `serve` starts the container. Around them:
   that only a host reboot restores, and the boot then wedges at the first large host→device
   DMA (`could only pin N of M pages` in dmesg). If a stop reports anything but a clean
   shutdown and the next boot hangs early, reboot the host rather than retrying (issue #107).
+  A reset of only some chips can leave the fabric to the others stale: on a QuietBox 2, a
+  4-chip mesh after a reset of chips 2,3 hung once and failed with `Fabric Router Sync:
+  Timeout` once. So the reset also covers the host's other chips when nothing holds them: no
+  running container claims them, a scan of every process (as root, or through passwordless
+  `sudo -n`) finds none that holds UMD's chip lock for them or is `tt-smi`/`tt-flash`, and
+  their lock in `/dev/shm` has no live holder. A process that only keeps a chip open without
+  the lock (a telemetry daemon) does not count. A chip any check cannot clear is left alone
+  and named, because under rootless Docker another user's chip can look free; before a mesh
+  that spans it, reset every chip once nothing else uses them.
 - `tt-model rm you/my-model` — removes a *pulled* container package, including its HF
   snapshot. `--keep-cache` keeps the JIT/weight caches for a fast re-pull;
   `--include-weights` also deletes the weights from the HF cache (off by default — they
@@ -510,6 +532,27 @@ while writing it against 80 s reading it. It is a tradeoff, not a free win — i
 roughly equal to the weights (105 GB for FLUX.2, on top of what the HF cache already holds),
 and nothing reports it, because `tt_dit` silently reconverts when `TT_DIT_CACHE_DIR` is unset
 rather than failing. `tt-model rm` removes the whole parent; `--keep-cache` keeps it.
+
+### Where the files live
+
+- **tt-model's own state** always lives under `~/.cache/tt-model`: pulled manifests
+  (`pulled/`), the per-model caches above, and build logs. It does not follow
+  `XDG_CACHE_HOME`, except the index of installed packages (`installed.json`), which does.
+- **Weights and package files** live in the Hugging Face cache: `HF_HOME` (or
+  `HF_HUB_CACHE`), which defaults to `$XDG_CACHE_HOME/huggingface` and otherwise
+  `~/.cache/huggingface`.
+
+So setting `XDG_CACHE_HOME` moves the weights but not tt-model's state: a "fresh" cache made
+that way still serves the manifest and compiled caches tt-model already has. For a first-start
+check from a truly clean state, give tt-model a fresh `HOME`, and point `HF_HOME` at the
+existing HF cache to keep the weights (set `HF_HOME` first, before `HOME` changes):
+
+```
+HF_HOME=$HOME/.cache/huggingface HOME=$(mktemp -d) tt-model serve org/model
+```
+
+Leave out `HF_HOME` to download the weights again as well. Remove the image (`docker rmi`)
+too if the check should load it from the Hub.
 
 ### Which chips a serve gets
 
