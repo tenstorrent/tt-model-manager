@@ -37,9 +37,9 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           # The floor in pyproject. The wheel is pure Python, so this only decides what
           # the smoke test runs against.
@@ -120,7 +120,7 @@ jobs:
           # from the wheel without breaking any import.
           /tmp/smoke/bin/python -c "from importlib.resources import files; d = files('tt_kernel') / 'docker'; assert (d / 'Dockerfile').is_file() and (d / 'entrypoint.sh').is_file(); print('package data OK')"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -140,12 +140,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}

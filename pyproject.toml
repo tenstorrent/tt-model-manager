@@ -31,6 +31,10 @@ tt-kernel = "tt_kernel.cli:main"  # legacy alias (deprecated)
 # The version lives in src/tt_kernel/__init__.py, which `tt-model --version` also reads.
 version = { attr = "tt_kernel.__version__" }
 
+[tool.uv]
+# Rebuild the editable install when __version__ changes, not only pyproject.toml.
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/tt_kernel/__init__.py" }]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
