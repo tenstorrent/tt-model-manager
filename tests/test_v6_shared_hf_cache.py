@@ -16,6 +16,8 @@ from typer.testing import CliRunner
 from tt_kernel import cli, container_cli, localdb, packaging
 from tt_kernel.manifest import Manifest, Mesh, Producer, WeightsRef
 
+from test_pull_weights_cache import _make_pre_shared_cache
+
 runner = CliRunner()
 
 
@@ -31,12 +33,16 @@ def _thin_run_sh(tmp_path):
     return staged
 
 
-def _v5_run_sh():
-    return packaging.render_run_sh(Manifest(
+def _v5_manifest():
+    return Manifest(
         schema_version="5", name="m", arch="blackhole", tt_metal_version="0.75.0",
         producer=Producer(tt_kernel_version="0.0.0", created_at="2026-08-20T00:00:00Z"),
         weights=WeightsRef(repo="org/model"), mesh=Mesh(devices=1, topology="P150"),
-    ))
+    )
+
+
+def _v5_run_sh():
+    return packaging.render_run_sh(_v5_manifest())
 
 
 def _hf_home(run_sh: str, here: Path, env: dict) -> Path:
@@ -93,3 +99,20 @@ def test_rm_include_weights_deletes_a_v6_bundles_weights(tmp_path, monkeypatch):
     res = runner.invoke(cli.app, ["rm", "org/bundle", "--include-weights"])
     assert res.exit_code == 0, res.output
     assert not install.exists() and purged == ["org/weights"]
+
+
+def test_rm_of_a_pre_shared_cache_v6_bundle_does_not_claim_its_weights_were_kept(
+        tmp_path, monkeypatch):
+    install, purged = _installed_thin(tmp_path, monkeypatch)
+    _make_pre_shared_cache(install)
+    res = runner.invoke(cli.app, ["rm", "org/bundle", "--include-weights"])
+    assert res.exit_code == 0, res.output
+    assert not install.exists() and purged == []
+    assert "weights kept" not in res.output
+
+
+def test_install_sh_header_names_where_the_hf_weights_go(tmp_path):
+    thin = (_thin_run_sh(tmp_path) / "install.sh").read_text()
+    v5 = packaging.render_install_sh(_v5_manifest())
+    assert "HF weights go to the shared HF cache" in thin
+    assert "HF weights go to the shared HF cache" not in v5

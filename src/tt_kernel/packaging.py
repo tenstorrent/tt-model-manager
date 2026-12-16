@@ -736,6 +736,11 @@ def render_install_sh(manifest: Manifest) -> str:
             "offline, from the vendored wheels (reproducible, no network)" if vendored else
             "from the CPU index (deps not vendored — pass --vendor-deps for offline)"
         )
+    caches_note = (
+        "caches (run.sh points TT_CACHE_PATH/... here; HF weights go to the shared HF cache)"
+        if manifest.is_thin else "caches/weights (run.sh points HF_HOME/TT_CACHE_PATH/... here)"
+    )
+    hf_outside = ", the HF weights," if manifest.is_thin else ""
     return f"""#!/usr/bin/env bash
 # Install this self-contained TT model package into an isolated, reproducible venv (via uv).
 # Usage: ./{INSTALL_SCRIPT} [venv-path]   (default: ./venv)
@@ -743,8 +748,8 @@ def render_install_sh(manifest: Manifest) -> str:
 #
 # HERMETIC INSTALL: everything the model needs to SERVE ends up UNDER this folder — the pinned
 # interpreter (in .python/), the venv (with package contents copied in), and at serve time the
-# caches/weights (run.sh points HF_HOME/TT_CACHE_PATH/... here). After this runs, serving depends
-# on nothing outside the folder except the TT device, system libc, and the exact externally managed
+# {caches_note}. After this runs, serving depends
+# on nothing outside the folder except the TT device, system libc{hf_outside} and the exact externally managed
 # SFPI version declared by TTNN. Only THIS install step reaches the network (to fetch the interpreter
 # and, unless --vendor-deps, the pip deps).
 set -euo pipefail

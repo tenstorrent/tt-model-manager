@@ -1132,8 +1132,9 @@ def _materialize_and_record(
             # A user who pre-staged weights keeps them across a reinstall (resumable from the HF
             # cache) instead of silently dropping them and refetching at load time.
             typer.echo(f"Downloading weights {manifest.weights.repo_id} ...")
+            shared = runtime.uses_shared_hf_cache(dest, thin=manifest.is_thin)
             weights_path = runtime.download_weights(
-                manifest.weights, runtime.serve_hub_cache(dest, thin=manifest.is_thin))
+                manifest.weights, runtime.serve_hub_cache(dest, thin=shared))
 
         run_script = dest / ((manifest.bundled.run_script if manifest.bundled else None) or "run.sh")
         localdb.record(repo_id, {
@@ -2401,7 +2402,8 @@ def _rm_one(repo_id: str, entry: dict, *, keep_cache: bool, include_weights: boo
         p = Path(install_dir)
         try:  # a v6 bundle's weights live in the shared HF cache, outside the folder
             m = Manifest.from_json((p / MANIFEST_NAME).read_text())
-            weight_refs = m.weight_refs if m.is_thin else []
+            shared = runtime.uses_shared_hf_cache(p, thin=m.is_thin)
+            weight_refs = m.weight_refs if shared else []
         except (OSError, ValueError):
             pass
         if p.is_dir():

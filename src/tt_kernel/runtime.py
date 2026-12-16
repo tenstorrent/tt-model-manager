@@ -55,6 +55,13 @@ def serve_hub_cache(install_dir: Path, *, thin: bool) -> Path:
     return install_dir / ".hf" / "hub"
 
 
+def uses_shared_hf_cache(install_dir: Path, *, thin: bool) -> bool:
+    """Whether an installed bundle's ``run.sh`` reads the shared HF cache rather than ``<install>/.hf``."""
+    # v6 bundles published before the shared cache still ship a run.sh that reads $HERE/.hf.
+    run_sh = install_dir / "run.sh"
+    return thin and run_sh.is_file() and "$HERE/.hf" not in run_sh.read_text()
+
+
 def download_weights(weights: WeightsRef, cache_dir: Path) -> Path:
     """Download a model's weights into the HF hub cache ``cache_dir``; returns the snapshot dir.
 
