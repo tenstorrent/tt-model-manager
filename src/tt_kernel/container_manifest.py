@@ -37,6 +37,7 @@ from pydantic import (
     model_validator,
 )
 
+from . import SUMMARY_MAXLEN
 from .manifest import (
     CONTAINER_SCHEMA,
     CardSpec,
@@ -327,7 +328,16 @@ class CardSettings(CardSpec):
         card._retired_notes = notes
         return card
 
-    @field_validator("license", "pipeline_tag", "base_model", mode="before")
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _summary_has_no_control_chars(cls, v):
+        from .hub import has_control_chars
+
+        if isinstance(v, str) and has_control_chars(v):
+            raise ValueError("card.summary must not contain control characters.")
+        return v
+
+    @field_validator("license", "pipeline_tag", "base_model", "summary", mode="before")
     @classmethod
     def _collapse_authored_whitespace(cls, v):
         """Normalise the fields that go into frontmatter VERBATIM.
@@ -348,6 +358,20 @@ class CardSettings(CardSpec):
         if isinstance(v, list):
             return [_flat(s) for s in v]
         return _flat(v)
+
+    @field_validator("summary")
+    @classmethod
+    def _summary_fits_one_line(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        if not v:
+            return None
+        if len(v) > SUMMARY_MAXLEN:
+            raise ValueError(
+                f"card.summary is {len(v)} characters; keep it to {SUMMARY_MAXLEN} or fewer — "
+                "it shares one line with the model name in `tt-model search`."
+            )
+        return v
 
     @model_validator(mode="after")
     def _license_is_a_hub_identifier(self) -> "CardSettings":

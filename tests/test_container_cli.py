@@ -1077,6 +1077,8 @@ def test_push_takes_the_repo_from_the_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(container_cli, "push_container",
                         lambda d, m, r: calls.update(dir=d, repo=r))
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     res = runner.invoke(cli.app, ["push", str(_staged(tmp_path, repo="raahem/qwen"))])
     assert res.exit_code == 0, res.output
     assert calls["repo"] == "raahem/qwen"
@@ -1087,6 +1089,8 @@ def test_an_explicit_repo_overrides_the_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(container_cli, "push_container",
                         lambda d, m, r: calls.update(repo=r))
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     res = runner.invoke(cli.app, ["push", str(_staged(tmp_path)), "--repo", "other/name"])
     assert res.exit_code == 0, res.output
     assert calls["repo"] == "other/name"
@@ -1098,6 +1102,8 @@ def test_visibility_is_still_tri_state_for_a_container_push(tmp_path, monkeypatc
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_ensure_repo",
                         lambda repo_id, private, **k: seen.update(private=private))
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     runner.invoke(cli.app, ["push", str(_staged(tmp_path))])
     assert seen["private"] is None            # said nothing -> change nothing
     runner.invoke(cli.app, ["push", str(_staged(tmp_path)), "--private"])
@@ -1111,6 +1117,8 @@ def test_publish_lists_a_container_package_after_the_upload(tmp_path, monkeypatc
     monkeypatch.setattr(container_cli, "push_container",
                         lambda *a, **k: order.append("upload"))
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: order.append(("list", repo_id, listed)))
 
@@ -1126,6 +1134,7 @@ def test_a_container_push_without_publish_lists_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
     monkeypatch.setattr(hub, "is_listed", lambda r: False)   # not previously listed
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: calls.append(repo_id))
 
@@ -1142,6 +1151,7 @@ def test_a_plain_push_preserves_an_existing_catalog_listing(tmp_path, monkeypatc
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
     monkeypatch.setattr(hub, "is_listed", lambda r: True)    # already in the catalog
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: calls.append((repo_id, listed)))
 
@@ -1159,6 +1169,7 @@ def test_push_private_on_a_listed_repo_delists_it_not_restores(tmp_path, monkeyp
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)     # flips to private
     monkeypatch.setattr(hub, "is_listed", lambda r: True)             # was listed (public)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: calls.append((repo_id, listed)))
 
@@ -1208,6 +1219,8 @@ def test_publish_alone_implies_public_and_lists(tmp_path, monkeypatch):
                         lambda *a, **k: seen["order"].append("upload"))
     monkeypatch.setattr(cli, "_ensure_repo",
                         lambda repo_id, private: seen.update(ensure_private=private))
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: seen["order"].append(("list", repo_id, listed)))
 
@@ -1222,6 +1235,8 @@ def test_a_failed_listing_does_not_read_as_a_failed_push(tmp_path, monkeypatch):
     """The image is already on the Hub; report the leftover step, do not fail the push."""
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
 
     def boom(repo_id, listed):
         raise RuntimeError("hub said no")
@@ -3107,6 +3122,7 @@ def _push_hub(monkeypatch, *, listed):
     monkeypatch.setattr(container_cli, "push_container", lambda *a, **k: order.append("upload"))
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: order.append("create"))
     monkeypatch.setattr(hub, "is_listed", lambda r: listed)
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
     monkeypatch.setattr(hub, "set_catalog_listing",
                         lambda repo_id, listed: order.append(("list", listed)))
     return order

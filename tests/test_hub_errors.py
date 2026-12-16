@@ -560,3 +560,55 @@ def test_serve_still_serves_an_installed_bare_name(monkeypatch):
     res = runner.invoke(cli.app, ["serve", "kabadoo", "--no-update-check"])
     assert res.exit_code == 0, res.output
     assert served and served[0]["repo_id"] == "kabadoo"
+
+
+# ------------------------------------------------------------- card writes (describe)
+from tt_kernel import auth, cli, hub  # noqa: E402
+from tt_kernel.hub import classify_write_error  # noqa: E402
+
+FORBIDDEN = "403 Forbidden: You don't have the rights to create a commit on this repo."
+
+
+def _describe_failing_with(monkeypatch, exc, *, logged_in):
+    def boom(*_a, **_k):
+        raise exc
+    monkeypatch.setattr(hub, "set_summary", boom)
+    monkeypatch.setattr(auth, "has_token", lambda: logged_in)
+    res = runner.invoke(cli.app, ["describe", "me/bundle", "fast"])
+    assert res.exit_code != 0
+    return " ".join(res.output.replace("│", " ").split())
+
+
+def test_describe_logged_out_says_log_in_not_404(monkeypatch):
+    """Logged out, the Hub folds the write's 401 into RepositoryNotFoundError."""
+    out = _describe_failing_with(
+        monkeypatch, _exc("RepositoryNotFoundError", UNAUTHORIZED, 401), logged_in=False)
+    assert "not logged in" in out and "tt-model login" in out
+    assert "404" not in out and "id is wrong" not in out
+
+
+def test_describe_without_write_access_names_the_repo(monkeypatch):
+    out = _describe_failing_with(
+        monkeypatch, _exc("HfHubHTTPError", FORBIDDEN, 403), logged_in=True)
+    assert "do not have write access to me/bundle" in out
+    assert "read scope" not in out
+
+
+def test_describe_on_a_missing_repo_keeps_the_404_card(monkeypatch):
+    out = _describe_failing_with(
+        monkeypatch, _exc("RepositoryNotFoundError", REPO_NOT_FOUND, 404), logged_in=True)
+    assert "no such bundle, or no access" in out
+    assert "not logged in" not in out
+
+
+def test_write_401_with_a_token_is_a_rejected_token():
+    d = classify_write_error(_exc("HfHubHTTPError", UNAUTHORIZED, 401), "me/bundle",
+                             logged_in=True)
+    assert d["cause"] == "your token was rejected"
+    assert "read scope" not in d["detail"]
+
+
+def test_write_offline_still_says_offline_when_logged_out():
+    exc = _exc("ConnectionError", "Max retries exceeded with url: /api/models/me/bundle")
+    assert (classify_write_error(exc, "me/bundle", logged_in=False)["cause"]
+            == "cannot reach the Hub")
