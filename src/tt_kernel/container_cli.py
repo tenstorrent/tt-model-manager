@@ -1349,7 +1349,8 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
     console.milestone(f"{what} ready  {console.fmt_duration(view.elapsed)}")
     card_rows = getattr(launcher, "card_rows", None)
     console.console.print(_ready_card(name, endpoint, what,
-                                      card_rows(manifest, profile) if card_rows else None))
+                                      card_rows(manifest, profile) if card_rows else None,
+                                      openai_compatible=launcher.OPENAI_COMPATIBLE))
 
 
 def _host_summary(reqs) -> Optional[str]:
@@ -1380,21 +1381,32 @@ def _feed(tracker: BootTracker, view):
     return on_line
 
 
-def _ready_card(name: str, endpoint: str, target: str, rows=None):
+def _ready_card(name: str, endpoint: str, target: str, rows=None, *,
+                openai_compatible: bool = True):
     """The end-of-boot card: where the server is and what to do next.
 
     ``rows`` replaces the one-server rows for a package that serves several (a co-host
-    group: one row per member, then its status endpoint)."""
-    return console.ready_panel(
-        name,
-        rows or [
+    group: one row per member, then its status endpoint). A non-chat kind has no
+    ``/v1/chat/completions``, so it gets its health route and model card, not a chat prompt."""
+    if not rows:
+        rows = [
             ("endpoint", endpoint),
             ("models", f"curl {endpoint}/v1/models"),
+        ]
+        if openai_compatible:
             # `check` takes a prompt, not a package id: it asks the running server which
             # model it serves. A target here would be parsed as the prompt and "hello"
             # rejected as an unexpected argument.
-            ("try", 'tt-model check "hello"'),
-        ],
+            rows.append(("try", 'tt-model check "hello"'))
+        else:
+            rows.append(("health", f"curl {endpoint}/v1/health"))
+            # Only a Hub target carries a card to point at; a locally packaged manifest is
+            # served by its own `name`, which is not a repo id.
+            if "/" in target:
+                rows.append(("routes", f"https://huggingface.co/{target}"))
+    return console.ready_panel(
+        name,
+        rows,
         footer_lines=[f"[muted]tt-model logs {target} -f   ·   tt-model stop {target}[/muted]"],
     )
 

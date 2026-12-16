@@ -56,6 +56,7 @@ THEME = Theme({
 })
 
 console = Console(theme=THEME, highlight=False, soft_wrap=False)
+err_console = Console(theme=THEME, stderr=True, highlight=False, soft_wrap=False)
 # A second console bound to the REAL stdout: writes here bypass step()'s capture,
 # so spinners and progress bars stay visible inside a captured block.
 _real_console = Console(theme=THEME, file=sys.__stdout__, highlight=False)
@@ -999,17 +1000,20 @@ def failure_card(name, diagnosis, log_file=None, consequence=None):
     """Render a diagnosis dict — {cause, detail, evidence, actions} — as the
     standard failure card. Build the dict in a pure function so the classification
     is unit-testable; see reference/patterns.md."""
-    lines = [f"[error]{diagnosis['detail']}[/error]"]
+    lines = [Text(diagnosis["detail"], style="error")]
     if diagnosis.get("evidence"):
-        lines.append(f"[muted]Log · {diagnosis['evidence'][:120]}[/muted]")
+        lines.append(Text(f"Log · {diagnosis['evidence'][:120]}", style="muted"))
     if consequence:
-        lines += ["", f"[warning]{consequence}[/warning]"]
-    lines += ["", "[info]Try:[/info]"]
-    lines += [f"[muted]  {action}[/muted]" for action in diagnosis.get("actions", ())]
+        lines += [Text(""), Text(consequence, style="warning")]
+    lines += [Text(""), Text("Try:", style="info")]
+    lines += [Text(f"  {action}", style="muted") for action in diagnosis.get("actions", ())]
     if log_file and not any(log_file in a for a in diagnosis.get("actions", ())):
-        lines.append(f"[muted]  tail -50 {log_file}[/muted]")
-    return notice_panel(f"[error]{name} — {diagnosis['cause']}[/error]", lines,
-                        border_style="error")
+        lines.append(Text(f"  tail -50 {log_file}", style="muted"))
+    return notice_panel(
+        Text(f"{name} — {diagnosis['cause']}", style="error"),
+        lines,
+        border_style="error",
+    )
 
 
 def terminal_width():
@@ -1037,12 +1041,14 @@ def set_no_color(value=True):
     Rebinds rather than mutating: a Console's colour system is fixed at construction, so
     the only reliable way to turn styling off after import is to build new ones.
     """
-    global console, _real_console
+    global console, err_console, _real_console
     if not value:
         return
     # color_system=None, not just no_color: no_color keeps bold/dim attributes.
     console = Console(theme=THEME, highlight=False, soft_wrap=False, no_color=True,
                       color_system=None)
+    err_console = Console(theme=THEME, stderr=True, highlight=False, soft_wrap=False,
+                          no_color=True, color_system=None)
     _real_console = Console(theme=THEME, file=sys.__stdout__, highlight=False, no_color=True,
                             color_system=None)
 

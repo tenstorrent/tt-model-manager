@@ -5,7 +5,7 @@
 
 import pytest
 
-from tt_kernel import container
+from tt_kernel import container, hub
 
 
 @pytest.fixture(autouse=True)
@@ -99,3 +99,12 @@ def real_labelled_containers(monkeypatch):
 def _no_real_board_scan(monkeypatch, tmp_path_factory):
     """Keep ``chip_boards`` off this host's real sysfs; board tests pass their own ``sys_root``."""
     monkeypatch.setattr(container, "TT_SYS_CLASS", str(tmp_path_factory.getbasetemp() / "no-tt-sysfs"))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_hub_api(monkeypatch):
+    """Forbid accidental live Hub I/O in offline tests; Hub tests stub ``hub._api``."""
+    def _blocked():
+        raise AssertionError("Offline test attempted live Hugging Face Hub I/O via hub._api()")
+
+    monkeypatch.setattr(hub, "_api", _blocked)

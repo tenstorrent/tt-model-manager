@@ -55,7 +55,7 @@ def test_publish_makes_a_private_repo_public_then_lists(monkeypatch):
     monkeypatch.setattr(hub, "set_visibility",
                         lambda repo_id, private: flipped.append((repo_id, private)))
     monkeypatch.setattr(hub, "set_catalog_listing",
-                        lambda repo_id, listed: listings.append((repo_id, listed)))
+                        lambda repo_id, listed: (listings.append((repo_id, listed)), True)[1])
 
     res = runner.invoke(cli.app, ["publish", "me/private-bundle"])
     assert res.exit_code == 0, res.output
@@ -78,7 +78,7 @@ def test_publish_reports_through_the_phase_body_not_raw_echo(monkeypatch):
     monkeypatch.setattr(hub, "fetch_manifest", _no_manifest)
     monkeypatch.setattr(hub, "is_private", lambda repo_id: True)
     monkeypatch.setattr(hub, "set_visibility", lambda repo_id, private: None)
-    monkeypatch.setattr(hub, "set_catalog_listing", lambda repo_id, listed: None)
+    monkeypatch.setattr(hub, "set_catalog_listing", lambda repo_id, listed: True)
 
     res = runner.invoke(cli.app, ["publish", "me/private-bundle"])
     assert res.exit_code == 0, res.output
@@ -95,7 +95,7 @@ def test_publish_lists_public_repo(monkeypatch):
     monkeypatch.setattr(hub, "fetch_manifest", _no_manifest)
     monkeypatch.setattr(hub, "is_private", lambda repo_id: False)
     monkeypatch.setattr(hub, "set_catalog_listing",
-                        lambda repo_id, listed: calls.append((repo_id, listed)))
+                        lambda repo_id, listed: (calls.append((repo_id, listed)), True)[1])
 
     res = runner.invoke(cli.app, ["publish", "me/public-bundle"])
     assert res.exit_code == 0
@@ -106,49 +106,46 @@ def test_publish_lists_public_repo(monkeypatch):
 def test_unpublish_delists(monkeypatch):
     calls = []
     monkeypatch.setattr(hub, "set_catalog_listing",
-                        lambda repo_id, listed: calls.append((repo_id, listed)))
+                        lambda repo_id, listed: (calls.append((repo_id, listed)), True)[1])
 
     res = runner.invoke(cli.app, ["unpublish", "me/public-bundle"])
     assert res.exit_code == 0
     assert calls == [("me/public-bundle", False)]
 
 
-def test_set_catalog_listing_adds_and_removes_tag(monkeypatch):
+def test_set_catalog_listing_adds_and_removes_tag(tmp_path, monkeypatch):
     """`set_catalog_listing` unions/removes exactly the catalog tag, preserving others."""
-    pushed = {}
+    import yaml
 
-    class FakeCardData:
-        def __init__(self, tags=None):
-            self.tags = tags or []
+    readme_file = tmp_path / "README.md"
+    uploads = []
 
-    class FakeCard:
-        def __init__(self, tags):
-            self.data = FakeCardData(list(tags))
+    class FakeApi:
+        def model_info(self, repo_id, **kw):
+            return type("Info", (), {"sha": "sha1", "card_data": None})()
 
-        def push_to_hub(self, repo_id, repo_type=None):
-            pushed["tags"] = list(self.data.tags)
+        def hf_hub_download(self, repo_id, filename, **kw):
+            return str(readme_file)
 
-    def fake_load(repo_id):
-        return FakeCard(["tt-model-cache", "blackhole"])
+        def upload_file(self, **kw):
+            uploads.append(kw["path_or_fileobj"].decode("utf-8"))
 
-    import huggingface_hub
-    monkeypatch.setattr(huggingface_hub, "ModelCard",
-                        type("MC", (), {"load": staticmethod(fake_load)}))
-    monkeypatch.setattr(huggingface_hub, "ModelCardData", FakeCardData)
+    monkeypatch.setattr(hub, "_api", lambda: FakeApi())
 
+    readme_file.write_text("---\nlicense: apache-2.0\ntags:\n- tt-model-cache\n- blackhole\n---\n\n# Card\n")
     hub.set_catalog_listing("me/x", listed=True)
-    assert TT_MODEL_CATALOG_TAG in pushed["tags"]
-    assert "blackhole" in pushed["tags"]  # existing tags preserved
+    meta = yaml.safe_load(uploads[-1].split("---")[1])
+    assert TT_MODEL_CATALOG_TAG in meta["tags"]
+    assert "blackhole" in meta["tags"]  # existing tags preserved
+    assert meta["license"] == "apache-2.0"
 
     # Now removal: card already carries the catalog tag.
-    def fake_load_listed(repo_id):
-        return FakeCard(["tt-model-cache", "blackhole", TT_MODEL_CATALOG_TAG])
-
-    monkeypatch.setattr(huggingface_hub, "ModelCard",
-                        type("MC", (), {"load": staticmethod(fake_load_listed)}))
+    readme_file.write_text(uploads[-1])
     hub.set_catalog_listing("me/x", listed=False)
-    assert TT_MODEL_CATALOG_TAG not in pushed["tags"]
-    assert "tt-model-cache" in pushed["tags"]
+    meta2 = yaml.safe_load(uploads[-1].split("---")[1])
+    assert TT_MODEL_CATALOG_TAG not in meta2["tags"]
+    assert "tt-model-cache" in meta2["tags"]
+    assert meta2["license"] == "apache-2.0"
 
 
 # -- the card gate -------------------------------------------------------------------
@@ -626,7 +623,7 @@ def test_classify_copy_error_defers_to_the_general_classifier_for_other_failures
 def test_unverify_delists_the_copy_and_keeps_it(monkeypatch):
     calls = []
     monkeypatch.setattr(hub, "set_catalog_listing",
-                        lambda rid, listed: calls.append((rid, listed)))
+                        lambda rid, listed: (calls.append((rid, listed)), True)[1])
     res = runner.invoke(cli.app, ["unverify", f"{TT_ORG}/Qwen3-32B"])
     assert res.exit_code == 0, res.output
     assert calls == [(f"{TT_ORG}/Qwen3-32B", False)]
@@ -862,3 +859,23 @@ def test_read_review_propagates_a_real_failure(monkeypatch):
 def test_read_review_reports_the_recorded_source(monkeypatch):
     _fake_card(monkeypatch, data={hub.VERIFIED_SOURCE_KEY: "me/listed"})
     assert hub.read_review(f"{TT_ORG}/x")[hub.VERIFIED_SOURCE_KEY] == "me/listed"
+
+
+def test_publish_already_listed_says_so_without_claiming_a_listing(monkeypatch):
+    monkeypatch.setattr(hub, "fetch_manifest", _no_manifest)
+    monkeypatch.setattr(hub, "is_private", lambda repo_id: False)
+    monkeypatch.setattr(hub, "set_catalog_listing", lambda repo_id, listed: False)
+
+    res = runner.invoke(cli.app, ["publish", "me/public-bundle"])
+    assert res.exit_code == 0, res.output
+    assert "already listed" in res.output
+    assert "listed me/public-bundle in the community catalog" not in res.output
+
+
+def test_unpublish_when_not_listed_changes_nothing(monkeypatch):
+    monkeypatch.setattr(hub, "set_catalog_listing", lambda repo_id, listed: False)
+
+    res = runner.invoke(cli.app, ["unpublish", "me/public-bundle"])
+    assert res.exit_code == 0, res.output
+    assert "not listed" in res.output
+    assert "delisted" not in res.output

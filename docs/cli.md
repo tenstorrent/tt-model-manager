@@ -105,12 +105,18 @@ tt-model package-thin you/mymodel ...               # author + push a v6 thin bu
 tt-model push         build/mymodel                 # push a staged v5.1 container package (repo id from its manifest)
 tt-model publish      you/mymodel                   # list a public bundle in the community catalog
 tt-model unpublish    you/mymodel                   # delist (repo untouched)
+tt-model describe     you/mymodel                   # print the bundle's current search blurb
+tt-model describe     you/mymodel "380 t/s/u @ 8k"  # set a one-line blurb shown next to it in `search`
+tt-model describe     you/mymodel --clear           # remove that blurb
 tt-model verify      you/mymodel                   # TT reviewers: copy a listed bundle into Tenstorrent/ as verified
 tt-model unverify    Tenstorrent/MyModel           # withdraw that copy from the catalog (repo kept)
 ```
 
-`push` accepts only a staged v5.1 container directory. `package-thin` pushes a v6 bundle itself
-when given a positional `<org>/<name>`; there is no separate push step for that format.
+`push` uploads a staged v5.1 container directory (using the repo recorded in its manifest, or
+`--repo`) or a staged v6 thin directory (with `--repo`). For v6 exact-directory push, `push`
+uploads the staged files and reviewed `README.md` verbatim — including replacing any remote
+search blurb unless that `README.md` already carries `tt_model_summary`. `package-thin` can also
+push a v6 bundle directly when given a positional `<org>/<name>`.
 
 Flags per format: [container_packages.md](container_packages.md) (v5.1) and
 [thin_packages.md](thin_packages.md) (v6). Visibility and catalog rules: [publishing.md](publishing.md).
