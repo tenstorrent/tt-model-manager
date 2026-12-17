@@ -757,39 +757,99 @@ def test_a_chat_package_still_gets_the_check_row(tmp_path, monkeypatch, capsys):
 # ------------------------------------------------------------------ stop
 
 
-def test_stop_reports_a_clean_shutdown(tmp_path, monkeypatch, capsys):
+def _stub_stop(monkeypatch, reset="not_needed", left_out=(), also_reset=(), why=None,
+               chips=(0,)):
+    """``container.stop`` as the CLI sees it: a dirty stop that resets calls ``on_reset``
+    first, with the chips the reset covers."""
+    seen = {}
     monkeypatch.setattr(container, "is_running", lambda name: True)
-    monkeypatch.setattr(container, "stop",
-                        lambda name, image=None: container.StopOutcome(True, "not_needed"))
+
+    def fake(name, image=None, *, grace_s=container.STOP_TIMEOUT_S, on_reset=None):
+        seen["grace_s"] = grace_s
+        if reset in ("ran", "failed") and image and on_reset:
+            on_reset(sorted({*chips, *also_reset}))
+        return container.StopOutcome(reset == "not_needed", reset, tuple(left_out),
+                                     tuple(also_reset), dict(why or {}))
+
+    monkeypatch.setattr(container, "stop", fake)
+    return seen
+
+
+def test_stop_reports_a_clean_shutdown(tmp_path, monkeypatch, capfd):
+    seen = _stub_stop(monkeypatch)
     container_cli.stop_container(_manifest(tmp_path))
-    out = capsys.readouterr().out
-    assert "stopped 1" in out
+    out = capfd.readouterr().out
+    assert "stopped 1" in out and "clean shutdown" in out
     assert "mesh" not in out.lower()
+    assert seen["grace_s"] == container.STOP_TIMEOUT_S
 
 
-def _stub_stop(monkeypatch, reset):
-    monkeypatch.setattr(container, "is_running", lambda name: True)
-    monkeypatch.setattr(container, "stop",
-                        lambda name, image=None: container.StopOutcome(False, reset))
+def test_stop_says_what_it_waits_for(tmp_path, monkeypatch, capfd):
+    """#228: 2 min 43 s behind a bare spinner. The row says how long it waits for the exit."""
+    _stub_stop(monkeypatch)
+    container_cli.stop_container(_manifest(tmp_path))
+    assert "waiting up to 2 min for it to exit" in capfd.readouterr().out
+
+
+def test_a_server_that_never_became_ready_gets_a_short_grace_and_is_told_so(
+        tmp_path, monkeypatch, capfd):
+    """#228: a server stuck in boot never acts on SIGTERM; the full grace only delays the kill
+    and the reset that follow anyway."""
+    seen = _stub_stop(monkeypatch, "ran")
+    monkeypatch.setattr(container, "reached_ready", lambda name, probe: False)
+    container_cli.stop_container(_manifest(tmp_path))
+    out = " ".join(capfd.readouterr().out.split())
+    assert seen["grace_s"] == container.STOP_TIMEOUT_UNREADY_S
+    assert "never became ready, so it gets 15 s to exit before it is killed" in out
+    assert "did not exit within 15 s: killed" in out
+
+
+def test_the_ready_probe_decides_the_grace(tmp_path, monkeypatch):
+    asked = []
+    _stub_stop(monkeypatch)
+    monkeypatch.setattr(container, "reached_ready",
+                        lambda name, probe: asked.append((name, probe)) or True)
+    m = _manifest(tmp_path)
+    container_cli.stop_container(m)
+    assert asked == [(container.container_name(m, m.container.resolve_profile(None)),
+                      container_cli.launcher_for(m.container.kind).ready_probe(m))]
+
+
+def test_the_reset_is_its_own_row_naming_the_chips(tmp_path, monkeypatch, capfd):
+    _stub_stop(monkeypatch, "ran", also_reset=(1, 2, 3))
+    container_cli.stop_container(_manifest(tmp_path))
+    out = capfd.readouterr().out
+    assert "resetting chips 0, 1, 2, 3" in out and "tt-smi -r, usually under a minute" in out
+    assert "did not exit within 2 min: killed" in out
 
 
 def test_a_scoped_reset_warns_that_a_mesh_spanning_the_chips_it_left_out_can_fail(
         tmp_path, monkeypatch, capsys):
     """On a QuietBox 2, after a dirty stop reset only chips 2,3, the next 4-chip mesh failed to
     bring up its fabric (once a hang, once a router-sync timeout) until every chip was reset."""
-    monkeypatch.setattr(container, "is_running", lambda name: True)
-    monkeypatch.setattr(container, "stop",
-                        lambda name, image=None: container.StopOutcome(False, "ran", (0, 1)))
+    _stub_stop(monkeypatch, "ran", left_out=(0, 1))
     container_cli.stop_container(_manifest(tmp_path))
     out = " ".join(capsys.readouterr().out.split())
     assert "chip(s) 0, 1 were not reset" in out
     assert "reset every chip" in out
 
 
+def test_chips_left_out_name_why_and_the_exact_command(tmp_path, monkeypatch, capsys):
+    """#228: "in use, or not provably free" left the user guessing which, and `tt-smi -r` is
+    not on every host. Say why per chip, and print the reset tt-model itself runs."""
+    _stub_stop(monkeypatch, "ran", left_out=(1, 2, 3), why={
+        1: "a container claims it", 2: "needs root", 3: "needs root"})
+    m = _manifest(tmp_path)
+    container_cli.stop_container(m)
+    out = capsys.readouterr().out
+    flat = " ".join(out.split())
+    assert "(chip 1: a container claims it; chips 2, 3: needs root)" in flat
+    command = container.reset_command(container.image_ref(m))
+    assert any(line.strip() == command for line in out.splitlines()), out
+
+
 def test_a_widened_reset_names_the_chips_it_also_reset(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(container, "is_running", lambda name: True)
-    monkeypatch.setattr(container, "stop", lambda name, image=None: container.StopOutcome(
-        False, "ran", (1,), (0,)))
+    _stub_stop(monkeypatch, "ran", left_out=(1,), also_reset=(0,), chips=(2,))
     container_cli.stop_container(_manifest(tmp_path))
     out = " ".join(capsys.readouterr().out.split())
     assert "also reset chip(s) 0: nothing holds them" in out
@@ -809,25 +869,27 @@ def test_a_reset_that_ran_is_reported_without_promising_the_next_boot_is_safe(
     assert "could only pin" in out and "reboot" in out and "issue #107" in out
 
 
-def test_a_failed_reset_says_the_mesh_is_still_dirty_and_to_reboot(tmp_path, monkeypatch, capsys):
+def test_a_failed_reset_says_the_mesh_is_still_dirty_and_to_reboot(tmp_path, monkeypatch, capfd):
     """The old code reported a failed reset exactly like a successful one. If tt-smi -r did
     NOT complete, the mesh is definitely still dirty — say reboot, not 'a reset was attempted'."""
     _stub_stop(monkeypatch, "failed")
     container_cli.stop_container(_manifest(tmp_path))
-    out = " ".join(capsys.readouterr().out.split())  # console wraps; compare unwrapped
+    out = " ".join(capfd.readouterr().out.split())  # console wraps; compare unwrapped
+    assert "✗ resetting chip 0 did not complete" in out
     assert "did not complete" in out and "still dirty" in out
     assert "Reboot the HOST" in out
     assert "the next boot is safe" not in out
 
 
-def test_a_skipped_reset_does_not_claim_a_reset_was_attempted(tmp_path, monkeypatch, capsys):
+def test_a_skipped_reset_does_not_claim_a_reset_was_attempted(tmp_path, monkeypatch, capfd):
     """When a sibling reclaimed the chips the reset is deliberately NOT run. The old message
     said 'a reset was attempted with tt-smi' — false. Say it was skipped and why."""
     _stub_stop(monkeypatch, "skipped")
     container_cli.stop_container(_manifest(tmp_path))
-    out = " ".join(capsys.readouterr().out.split())  # console wraps; compare unwrapped
+    out = " ".join(capfd.readouterr().out.split())  # console wraps; compare unwrapped
     assert "NOT reset" in out and "another container" in out
     assert "attempted" not in out.lower()
+    assert "✓ resetting" not in out and "reset skipped" in out
     assert "the next boot is safe" not in out
 
 
@@ -885,8 +947,8 @@ def test_stop_without_profile_stops_only_what_is_running_and_says_so(
         tmp_path, monkeypatch, capsys):
     m = _two_containers(tmp_path, monkeypatch, running={"tt-model-my-model-p150x2"})
     stopped = []
-    monkeypatch.setattr(container, "stop",
-                        lambda name, image=None: stopped.append(name) or container.StopOutcome(True))
+    monkeypatch.setattr(container, "stop", lambda name, image=None, **kw:
+                        stopped.append(name) or container.StopOutcome(True))
     container_cli.stop_container(m)
     assert stopped == ["tt-model-my-model-p150x2"]
     assert "stopped 1" in capsys.readouterr().out
@@ -895,7 +957,7 @@ def test_stop_without_profile_stops_only_what_is_running_and_says_so(
 def test_stop_with_only_exited_containers_reports_nothing_running(tmp_path, monkeypatch, capsys):
     m = _two_containers(tmp_path, monkeypatch, running=set())
     monkeypatch.setattr(container, "stop",
-                        lambda name, image=None: pytest.fail(f"stopped exited {name}"))
+                        lambda name, image=None, **kw: pytest.fail(f"stopped exited {name}"))
     container_cli.stop_container(m)
     assert "nothing running" in capsys.readouterr().out
 

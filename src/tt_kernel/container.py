@@ -38,12 +38,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import compat
 from .manifest import DEFAULT_PORT, Manifest, ServeProfile
@@ -119,6 +120,10 @@ def _b(value: bool) -> str:
 # devices needing a reset before anything can open them again. Boot alone is ~10 minutes,
 # so the grace period is deliberately generous.
 STOP_TIMEOUT_S = 120
+#: The grace for a server whose log never showed its ready line: one stuck in boot (at device
+#: open, or spinning in a load) does not act on SIGTERM, and waiting the full grace only
+#: delays the kill and the reset that follow anyway.
+STOP_TIMEOUT_UNREADY_S = 15
 
 # 128 + SIGKILL(9): docker's grace period expired and it hard-killed the server.
 SIGKILL_EXIT_CODE = "137"
@@ -1191,14 +1196,21 @@ class StopOutcome:
     reset: str = "not_needed"
     left_out: Tuple[int, ...] = ()
     also_reset: Tuple[int, ...] = ()
+    #: why each ``left_out`` chip may be in use (``chips_in_use``'s reasons)
+    why_left_out: Dict[int, str] = field(default_factory=dict, compare=False)
 
     def __bool__(self) -> bool:  # ergonomic: `if stop(...)` still means "was it clean?"
         return self.clean
 
 
-def stop(name: str, image: Optional[str] = None) -> StopOutcome:
+def stop(name: str, image: Optional[str] = None, *, grace_s: int = STOP_TIMEOUT_S,
+         on_reset: Optional[Callable[[Optional[List[int]]], None]] = None) -> StopOutcome:
     """SIGTERM-first stop. Reports whether the shutdown was clean and, if not, what became
     of the dirty mesh (see ``StopOutcome``).
+
+    ``grace_s`` is how long the server gets to exit before it is killed (see
+    ``STOP_TIMEOUT_UNREADY_S``). ``on_reset(chips)`` is called just before a reset starts,
+    with the chips it covers (None: the whole directory), so a caller can say what it waits on.
 
     ``docker stop`` sends SIGTERM and escalates to SIGKILL after the timeout. A kill means
     the server never closed the mesh — eth cores are left dirty — so in that case the mesh is
@@ -1230,7 +1242,7 @@ def stop(name: str, image: Optional[str] = None) -> StopOutcome:
     was_running = bool(parts) and parts[0] == "true"
     device_ids = _parse_device_ids(parts[1]) if len(parts) > 1 else None
 
-    _run(["docker", "stop", "--timeout", str(STOP_TIMEOUT_S), name],
+    _run(["docker", "stop", "--timeout", str(grace_s), name],
          capture_output=True, text=True)
 
     clean = True
@@ -1267,10 +1279,30 @@ def stop(name: str, image: Optional[str] = None) -> StopOutcome:
     in_use = chips_in_use(others) if others else {}
     also = tuple(c for c in others if c not in in_use)
     scope = None if device_ids is None else sorted({*device_ids, *also})
+    if on_reset is not None:
+        on_reset(scope)
     # reset_mesh's bool is the whole fix for #107: a nonzero/timed-out tt-smi means the mesh
     # is still dirty, and the caller must say "reboot", not "a reset was attempted".
     reset = "ran" if reset_mesh(image, device_ids=scope) else "failed"
-    return StopOutcome(False, reset, tuple(in_use), also)
+    return StopOutcome(False, reset, tuple(in_use), also, in_use)
+
+
+def reached_ready(name: str, probe: str) -> bool:
+    """Did the container's log ever show the launcher's ready line?
+
+    True when the log cannot be read: only a server known never to have come up gets the
+    short grace. Streamed, and stopped at the first match, since a long-lived server's log is big.
+    """
+    try:
+        proc = subprocess.Popen(["docker", "logs", name], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors="replace")
+    except OSError:
+        return True
+    with proc:
+        found = any(probe in line for line in proc.stdout)  # type: ignore[union-attr]
+        if found:
+            proc.kill()
+    return found or proc.returncode != 0
 
 
 def _left_out(device_ids: Optional[Sequence[int]]) -> Tuple[int, ...]:
@@ -1291,6 +1323,10 @@ _FUTEX_TID_MASK = 0x3FFFFFFF
 
 #: Tools that open a chip without UMD's lock, doing something a reset must not cut short.
 _RESET_TOOLS = ("tt-smi", "tt-flash")
+
+#: tt-kmd (2.x) lists, readable by anyone, the pid of every process that has the chip open.
+KMD_CHIP_PIDS = "/proc/driver/tenstorrent/{}/pids"
+PROC_ROOT = Path("/proc")
 
 #: Run as root: one line per open tt device on the host, "<pid> <major>:<minor> <lock word>
 #: <comm>". The lock word is read from the process's OWN /dev/shm (a container with a private
@@ -1359,12 +1395,13 @@ def chips_in_use(chips: Sequence[int]) -> Dict[int, str]:
     """Which of ``chips`` something may still hold, each with the reason; the others are free.
 
     A chip is free only when every check clears it: no running container claims it (the same
-    rules as the picker), a scan of EVERY process's fds (root or ``sudo -n``) finds none that
-    has it open while holding UMD's lock for it (in that process's own /dev/shm) or while
-    being tt-smi/tt-flash, and its lock in this host's /dev/shm has no live holder. A process
-    that only has the node open without the lock (a telemetry daemon) does not run a device
-    there. Anything a check cannot read counts as held: another user's chip can look free to
-    docker and to an unprivileged /proc scan, and resetting it would wipe their live mesh.
+    rules as the picker), its lock in this host's /dev/shm has no live holder, and no process
+    that has it open holds UMD's lock for it (in that process's own /dev/shm) or is
+    tt-smi/tt-flash. A process that only has the node open without the lock (a telemetry
+    daemon) does not run a device there. Those processes come from a scan of every process's
+    fds (root or ``sudo -n``), else from the driver's list (``_opener_in_use``). Anything a
+    check cannot read counts as held: another user's chip can look free to docker and to an
+    unprivileged /proc scan, and resetting it would wipe their live mesh.
     """
     claimed = _container_claimed_devices(all_device_ids())
     holders = _device_holders()
@@ -1375,18 +1412,75 @@ def chips_in_use(chips: Sequence[int]) -> Dict[int, str]:
             busy[chip] = "docker could not be asked"
         elif chip in claimed:
             busy[chip] = "a container claims it"
-        elif holders is None:
-            busy[chip] = "not every process could be checked (needs root or passwordless sudo)"
         elif rdev is None:
             busy[chip] = "its device node could not be read"
         elif word is None or word & _FUTEX_TID_MASK:
             busy[chip] = "a process holds its UMD lock"
+        elif holders is None:
+            why = _opener_in_use(chip)
+            if why:
+                busy[chip] = why
         else:
             for pid, dev, held, comm in holders:
                 if dev == rdev and (held & _FUTEX_TID_MASK or comm.startswith(_RESET_TOOLS)):
                     busy[chip] = f"process {pid} ({comm}) is using it"
                     break
     return busy
+
+
+def _opener_in_use(chip: int) -> Optional[str]:
+    """Without root: why a process that has ``chip`` open may be using it, or None.
+
+    The driver names every process with the chip open. One in this pid namespace that sees
+    the same /dev/shm as tt-model keeps its UMD lock in the file the caller has found free, so
+    it runs no device there unless it is tt-smi/tt-flash. One in a container or with a
+    /dev/shm of its own (a hostPID pod, ``unshare -m``) keeps its lock where only root can
+    look, and one whose /proc cannot be read cannot be judged: all count as using it.
+    """
+    try:
+        pids = sorted({int(p) for p in Path(KMD_CHIP_PIDS.format(chip)).read_text().split()})
+        judged_from_host = not pids or _in_root_pid_namespace("self")
+        my_shm = _shm_mount("self") if pids else None
+    except (OSError, ValueError):
+        return "not every process could be checked (needs root or passwordless sudo)"
+    if not judged_from_host:
+        return "tt-model runs in a container, so the processes that have it open cannot be judged"
+    for pid in pids:
+        try:
+            comm = (PROC_ROOT / str(pid) / "comm").read_text().strip()
+            if comm.startswith(_RESET_TOOLS):
+                return f"process {pid} ({comm}) is using it"
+            if not _in_root_pid_namespace(str(pid)):
+                return (f"process {pid} ({comm}) in a container has it open (only root can "
+                        "see whether it runs a device)")
+            shm = _shm_mount(str(pid))
+            if shm is None or shm != my_shm:
+                return (f"process {pid} ({comm}) has it open with a /dev/shm of its own (only "
+                        "root can see whether it runs a device)")
+        except (OSError, ValueError):
+            return f"process {pid} has it open and cannot be inspected"
+    return None
+
+
+def _shm_mount(pid: str) -> Optional[Tuple[str, str]]:
+    """What ``/proc/<pid>`` sees at /dev/shm, as (device, root within it), from its
+    mountinfo, which anyone can read; None if /dev/shm is not a mount or a later /dev hides it."""
+    top: Dict[str, Tuple[str, str, str, str]] = {}
+    for line in (PROC_ROOT / pid / "mountinfo").read_text().splitlines():
+        mount_id, parent, dev, root, point = line.split()[:5]
+        top[point] = (mount_id, parent, dev, root)  # oldest first: the last one is on top
+    shm, dev_dir = top.get("/dev/shm"), top.get("/dev")
+    if shm is None or (dev_dir is not None and shm[1] != dev_dir[0]):
+        return None
+    return shm[2], shm[3]
+
+
+def _in_root_pid_namespace(pid: str) -> bool:
+    """Is ``/proc/<pid>`` a process of the host's own pid namespace (one NSpid entry)?"""
+    for line in (PROC_ROOT / pid / "status").read_text().splitlines():
+        if line.startswith("NSpid:"):
+            return len(line.split()) == 2
+    return False
 
 
 def compose_reset_mesh(image: str, *, device_ids: Optional[Sequence[int]] = None) -> List[str]:
@@ -1401,6 +1495,12 @@ def compose_reset_mesh(image: str, *, device_ids: Optional[Sequence[int]] = None
         "--entrypoint", "tt-smi", image, "-r", "all",
     ]
     return cmd
+
+
+def reset_command(image: str) -> str:
+    """The command that resets every chip, as a user can paste it: the same throwaway
+    container ``stop`` runs, so it needs no tt-smi on the host."""
+    return shlex.join(compose_reset_mesh(image))
 
 
 def reset_mesh(image: str, *, device_ids: Optional[Sequence[int]] = None) -> bool:

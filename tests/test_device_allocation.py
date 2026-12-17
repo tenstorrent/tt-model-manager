@@ -558,6 +558,121 @@ def test_holders_are_matched_by_device_number_not_by_the_path_they_opened(monkey
     assert list(container.chips_in_use([0, 2])) == [2]
 
 
+#: The host's own mounts, as on a QuietBox 2: /dev/shm is tmpfs 0:29, mounted on /dev.
+HOST_MOUNTS = ("33 2 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n"
+               "29 33 0:7 / /dev rw - devtmpfs udev rw\n"
+               "35 29 0:29 / /dev/shm rw - tmpfs tmpfs rw\n")
+
+
+def _kmd(monkeypatch, tmp_path, openers, procs, *, me="NSpid:\t4242"):
+    """Without root: the driver lists ``openers[chip]`` pids; ``procs[pid]`` is (comm, NSpid
+    line[, mountinfo]) with the host's mounts by default, or None for a /proc entry that cannot
+    be read."""
+    monkeypatch.setattr(container, "KMD_CHIP_PIDS", str(tmp_path / "kmd" / "{}" / "pids"))
+    monkeypatch.setattr(container, "PROC_ROOT", tmp_path / "proc")
+    for chip, pids in openers.items():
+        (tmp_path / "kmd" / str(chip)).mkdir(parents=True)
+        (tmp_path / "kmd" / str(chip) / "pids").write_text("".join(f"{p}\n" for p in pids))
+    for pid, info in {"self": ("tt-model", me), **procs}.items():
+        d = tmp_path / "proc" / str(pid)
+        d.mkdir(parents=True)
+        if info is not None:
+            comm, nspid, mounts = (*info, HOST_MOUNTS)[:3]
+            (d / "comm").write_text(comm + "\n")
+            (d / "status").write_text(f"Name:\t{comm}\n{nspid}\nPPid:\t1\n")
+            (d / "mountinfo").write_text(mounts)
+
+
+def test_without_root_a_chip_only_a_host_telemetry_daemon_has_open_is_free(monkeypatch, tmp_path):
+    """#228: without root or passwordless sudo no idle chip could be proven free, so a dirty
+    stop never reset the rest of the board. The driver lists who has each chip open; a host
+    process (tt_telemetry_server keeps every chip open) keeps its UMD lock in the host /dev/shm,
+    which is free."""
+    _host(monkeypatch, holders=None)
+    _kmd(monkeypatch, tmp_path, {0: [9, 9], 1: []}, {9: ("tt_telemetry_se", "NSpid:\t9")})
+    assert container.chips_in_use([0, 1]) == {}
+
+
+#: A pod with hostPID, as tt_telemetry_server runs on p11t07: its own root and mount ids, but
+#: the host's /dev/shm (0:29) mounted in.
+POD_MOUNTS = ("6323 2764 0:93 / / rw - overlay overlay rw\n"
+              "6351 6323 0:435 / /dev rw - tmpfs tmpfs rw\n"
+              "6607 6351 0:29 / /dev/shm rw - tmpfs tmpfs rw\n")
+
+
+def test_without_root_a_host_pid_pod_that_shares_the_hosts_dev_shm_is_judged_free(monkeypatch,
+                                                                                tmp_path):
+    _host(monkeypatch, holders=None)
+    _kmd(monkeypatch, tmp_path, {0: [9]}, {9: ("tt_telemetry_se", "NSpid:\t9", POD_MOUNTS)})
+    assert container.chips_in_use([0]) == {}
+
+
+@pytest.mark.parametrize("mounts", [
+    # a hostPID pod or a `docker run --pid=host` without the host's /dev/shm: its own tmpfs
+    POD_MOUNTS.replace("0:29", "0:600"),
+    # the host's tmpfs, but a directory inside it bind-mounted as /dev/shm
+    POD_MOUNTS.replace("0:29 / /dev/shm", "0:29 /pod-7 /dev/shm"),
+    # no /dev/shm mount at all (apptainer --contain style /dev)
+    "".join(POD_MOUNTS.splitlines(keepends=True)[:2]),
+    # `unshare -m` then a fresh tmpfs over the host's /dev/shm: the later mount is on top
+    HOST_MOUNTS + "900 35 0:601 / /dev/shm rw - tmpfs none rw\n",
+    # `unshare -m` then a fresh /dev over /dev, which hides the host's /dev/shm
+    HOST_MOUNTS + "901 29 0:602 / /dev rw - tmpfs none rw\n",
+], ids=["own-tmpfs", "subdir-bind", "no-shm-mount", "tmpfs-over-shm", "dev-over-dev"])
+def test_without_root_a_host_pid_process_with_its_own_dev_shm_holds_the_chip(monkeypatch, tmp_path,
+                                                                             mounts):
+    """Nate #18 review: a process can share the host's pid namespace and still keep its UMD
+    lock in a /dev/shm of its own, which the host lock check never sees. Its mountinfo, which
+    anyone can read, tells; any /dev/shm but tt-model's own counts as holding the chip."""
+    _host(monkeypatch, holders=None)
+    _kmd(monkeypatch, tmp_path, {0: [9]}, {9: ("python3", "NSpid:\t9", mounts)})
+    assert container.chips_in_use([0]) == {
+        0: "process 9 (python3) has it open with a /dev/shm of its own (only root can see "
+           "whether it runs a device)"}
+
+
+def test_without_root_a_process_whose_mounts_cannot_be_read_holds_the_chip(monkeypatch, tmp_path):
+    _host(monkeypatch, holders=None)
+    _kmd(monkeypatch, tmp_path, {0: [9]}, {9: ("tt_telemetry_se", "NSpid:\t9")})
+    (tmp_path / "proc" / "9" / "mountinfo").unlink()
+    assert "cannot be inspected" in container.chips_in_use([0])[0]
+
+
+def test_without_root_a_process_in_a_container_holds_the_chip(monkeypatch, tmp_path):
+    """Its UMD lock is in its own /dev/shm, which only root can read."""
+    _host(monkeypatch, holders=None)
+    _kmd(monkeypatch, tmp_path, {0: [77]}, {77: ("python", "NSpid:\t77\t1")})
+    assert "process 77 (python) in a container" in container.chips_in_use([0])[0]
+
+
+def test_without_root_tt_smi_holds_the_chip(monkeypatch, tmp_path):
+    _host(monkeypatch, holders=None)
+    _kmd(monkeypatch, tmp_path, {0: [5]}, {5: ("tt-smi", "NSpid:\t5")})
+    assert container.chips_in_use([0]) == {0: "process 5 (tt-smi) is using it"}
+
+
+def test_without_root_a_process_that_cannot_be_inspected_holds_the_chip(monkeypatch, tmp_path):
+    """hidepid, or another user's process: not proven idle, so not reset."""
+    _host(monkeypatch, holders=None)
+    _kmd(monkeypatch, tmp_path, {0: [31]}, {})
+    assert "cannot be inspected" in container.chips_in_use([0])[0]
+
+
+def test_without_root_the_host_lock_still_decides_first(monkeypatch, tmp_path):
+    _host(monkeypatch, holders=None, words={0: TID})
+    _kmd(monkeypatch, tmp_path, {0: []}, {})
+    assert container.chips_in_use([0]) == {0: "a process holds its UMD lock"}
+
+
+def test_tt_model_in_a_container_cannot_judge_the_drivers_pids(monkeypatch, tmp_path):
+    """The driver's pids are the host's; inside a container /proc names other processes."""
+    _host(monkeypatch, holders=None)
+    _kmd(monkeypatch, tmp_path, {0: [9], 1: []}, {9: ("tt_telemetry_se", "NSpid:\t9")},
+         me="NSpid:\t4242\t12")
+    busy = container.chips_in_use([0, 1])
+    assert list(busy) == [0] and "runs in a container" in busy[0]
+
+
 def test_device_holders_parses_the_root_scan(monkeypatch):
     seen = []
 

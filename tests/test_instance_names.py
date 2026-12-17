@@ -66,7 +66,7 @@ def test_stop_without_a_name_stops_every_instance_and_with_one_only_that(tmp_pat
         {"name": f"{base}.{i}", "status": "Up", "model": m.name, "profile": profile,
          "instance": i, "port": "", "devices": ""} for i in ("b", "a")])
     stopped = []
-    monkeypatch.setattr(container, "stop", lambda n, image=None: (
+    monkeypatch.setattr(container, "stop", lambda n, image=None, **kw: (
         stopped.append(n), container.StopOutcome(True, "not_needed"))[1])
     container_cli.stop_container(m)
     assert stopped == [base, f"{base}.a", f"{base}.b"]

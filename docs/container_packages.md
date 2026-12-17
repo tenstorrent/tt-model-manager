@@ -385,7 +385,10 @@ run on a build host; a later `serve` starts the container. Around them:
   run` argv without running it (the test surface for every flag).
 - `tt-model logs you/my-model -f` — follow the boot (a cold first boot JIT-compiles kernels,
   ~10 min).
-- `tt-model stop you/my-model` — a clean `SIGTERM` closes the mesh. A `SIGKILL` leaves it
+- `tt-model stop you/my-model` — a clean `SIGTERM` closes the mesh. The server gets 2
+  minutes to exit, or 15 seconds if its log never showed the ready line (a boot stuck at
+  device open does not act on `SIGTERM`); the step says which while it waits, and the reset
+  that follows a kill is its own step naming the chips. A `SIGKILL` leaves it
   dirty: `stop` then runs a `tt-smi -r` scoped to that container's own chips (read back from
   the label `serve` set) and tells you what actually happened — the reset **ran**, **did not
   complete** (nonzero/timeout → the mesh is still dirty), or was **skipped** because another
@@ -400,9 +403,14 @@ run on a build host; a later `serve` starts the container. Around them:
   running container claims them, a scan of every process (as root, or through passwordless
   `sudo -n`) finds none that holds UMD's chip lock for them or is `tt-smi`/`tt-flash`, and
   their lock in `/dev/shm` has no live holder. A process that only keeps a chip open without
-  the lock (a telemetry daemon) does not count. A chip any check cannot clear is left alone
-  and named, because under rootless Docker another user's chip can look free; before a mesh
-  that spans it, reset every chip once nothing else uses them.
+  the lock (a telemetry daemon) does not count. Without root, tt-kmd's list of the processes
+  that have each chip open (`/proc/driver/tenstorrent/<chip>/pids`) stands in for the scan: a
+  host process there whose `/dev/shm` is the host's (its `/proc/<pid>/mountinfo` says so) keeps
+  its lock in the file already checked, while one in a container, or with a `/dev/shm` of its
+  own (a `hostPID` pod without the host's, `unshare -m`), counts as holding the chip. A chip
+  any check cannot clear is left alone and named with the reason, because under rootless
+  Docker another user's chip can look free; before a mesh that spans it, reset every chip once
+  nothing else uses them, with the command `stop` prints.
 - `tt-model rm you/my-model` — removes a *pulled* container package, including its HF
   snapshot. `--keep-cache` keeps the JIT/weight caches for a fast re-pull;
   `--include-weights` also deletes the weights from the HF cache (off by default — they

@@ -2736,9 +2736,11 @@ def stop(
 ) -> None:
     """Stop a running container package or v5/v6 bundle server, SIGTERM first.
 
-    A clean SIGTERM lets the server close the mesh on its way out. If the grace period
-    expires and docker has to SIGKILL, the devices are left needing a reset — so the mesh
-    is reset with tt-smi from a throwaway container, and you are told it happened.
+    A clean SIGTERM lets the server close the mesh on its way out. It gets 2 minutes, or
+    15 seconds if it never became ready (a boot stuck at device open ignores SIGTERM). If
+    docker has to SIGKILL, the devices are left needing a reset — so the mesh is reset with
+    tt-smi from a throwaway container, together with every other chip nothing holds, and
+    you are told it happened.
     """
     from . import container_cli
 

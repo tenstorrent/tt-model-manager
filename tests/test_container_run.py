@@ -693,6 +693,82 @@ def test_a_clean_sigterm_stop_does_not_reset_the_mesh(monkeypatch):
     assert stop_cmd[stop_cmd.index("--timeout") + 1] == str(container.STOP_TIMEOUT_S)
 
 
+def test_the_grace_period_is_the_callers(monkeypatch):
+    calls = _fake_docker(monkeypatch, running_state="true", exit_code="0")
+    container.stop("c", image="img", grace_s=container.STOP_TIMEOUT_UNREADY_S)
+    stop_cmd = next(c for c in calls if c[:2] == ["docker", "stop"])
+    assert stop_cmd[stop_cmd.index("--timeout") + 1] == str(container.STOP_TIMEOUT_UNREADY_S)
+
+
+def test_on_reset_names_the_chips_just_before_the_reset_runs(monkeypatch):
+    calls = _fake_docker(monkeypatch, running_state="true", exit_code="137",
+                         devices_label="2,3", in_use={1})
+    seen = []
+
+    def on_reset(chips):
+        seen.append((chips, any("--entrypoint" in c for c in calls)))
+    container.stop("c", image="img", on_reset=on_reset)
+    assert seen == [([0, 2, 3], False)]
+
+
+def test_on_reset_is_not_called_when_nothing_is_reset(monkeypatch):
+    seen = []
+    _fake_docker(monkeypatch, running_state="true", exit_code="0")
+    container.stop("c", image="img", on_reset=seen.append)
+    _fake_docker(monkeypatch, running_state="true", exit_code="137", devices_label="0,1",
+                 now_claimed=[1])
+    container.stop("c", image="img", on_reset=seen.append)
+    assert seen == []
+
+
+def test_the_chips_left_out_carry_the_reason(monkeypatch):
+    _fake_docker(monkeypatch, running_state="true", exit_code="137", devices_label="2,3")
+    outcome = container.stop("c", image="img")
+    assert outcome.why_left_out == {0: "held", 1: "held"}
+
+
+def test_the_reset_command_is_the_whole_board_reset_stop_runs():
+    assert container.reset_command("img:1") == shlex.join(container.compose_reset_mesh("img:1"))
+    assert container.reset_command("img:1").endswith("--entrypoint tt-smi img:1 -r all")
+
+
+class _Logs:
+    """A ``docker logs`` stand-in: its lines, then its exit code."""
+
+    def __init__(self, lines, rc=0):
+        import io
+
+        self.stdout, self.returncode, self.killed = io.StringIO("".join(lines)), None, False
+        self._rc = rc
+
+    def kill(self):
+        self.killed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.returncode = -9 if self.killed else self._rc
+
+
+@pytest.mark.parametrize("lines, rc, ready", [
+    (["booting\n", "INFO: Application startup complete.\n", "GET /v1/models\n"], 0, True),
+    (["booting\n", "Opening user mode device driver\n"], 0, False),
+    ([], 1, True),   # no log to read (gone, or a log driver docker cannot read back)
+])
+def test_reached_ready_reads_the_log_for_the_ready_line(real_reached_ready, monkeypatch,
+                                                         lines, rc, ready):
+    monkeypatch.setattr(container.subprocess, "Popen", lambda argv, **kw: _Logs(lines, rc))
+    assert container.reached_ready("c", "Application startup complete") is ready
+
+
+def test_reached_ready_without_docker_assumes_ready(real_reached_ready, monkeypatch):
+    def boom(argv, **kw):
+        raise FileNotFoundError("docker")
+    monkeypatch.setattr(container.subprocess, "Popen", boom)
+    assert container.reached_ready("c", "x") is True
+
+
 def test_a_sigkilled_container_triggers_a_mesh_reset(monkeypatch):
     """137 means the grace period expired: the mesh was never closed, eth cores are
     dirty, and the NEXT boot fails unless it is reset now."""

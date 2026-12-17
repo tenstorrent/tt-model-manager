@@ -36,6 +36,7 @@ import threading
 import time
 from rich.box import ROUNDED
 from rich.console import Console
+from rich.markup import escape
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.rule import Rule
@@ -159,18 +160,20 @@ def _render_result(label, handle):
 
 
 @contextlib.contextmanager
-def step(label, spinner=True, log_file=None):
+def step(label, spinner=True, log_file=None, status=""):
     """Run an operation as a single line: `label…` (spinning) → `✓ label  1.2s`.
 
     The block's stdout/stderr are captured and revealed ONLY if it fails (or
     appended to `log_file` if given). Handle: .detail("28.5.1"), .skip("nothing
     to do"), .fail(). Pass spinner=False when the block may prompt — a spinner
-    would fight the prompt for the row.
+    would fight the prompt for the row. `status` says what a long step waits on
+    while it runs (`label…  status  0:42`); the result line drops it.
     """
     handle = _StepHandle()
+    waiting = f"  [muted]{escape(status)}[/muted]" if status else ""
 
     if _VERBOSE:                      # verbose: stream everything, still mark ✓/✗
-        _real_console.print(f"[muted]{label}…[/muted]")
+        _real_console.print(f"[muted]{label}…[/muted]{waiting}")
         try:
             yield handle
         except BaseException:
@@ -208,6 +211,9 @@ def step(label, spinner=True, log_file=None):
                 text = Text()
                 text.append(f"{glyph} ", style="accent")
                 text.append(f"{label}…", style="muted")
+                if status:
+                    text.append(f"  {status}  {fmt_clock(time.monotonic() - handle.start)}",
+                                style="muted")
                 text.no_wrap, text.overflow = True, "crop"
                 with _lock:
                     with _real_console.capture() as cap:
@@ -234,7 +240,7 @@ def step(label, spinner=True, log_file=None):
             emit()
         return
 
-    _real_console.print(f"[muted]{label}…[/muted]")
+    _real_console.print(f"[muted]{label}…[/muted]{waiting}")
     try:
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             yield handle
