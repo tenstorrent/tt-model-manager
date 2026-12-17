@@ -103,7 +103,7 @@ def test_package_thin_publish_implies_public(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_ensure_repo",
                         lambda repo_id, private: seen.update(ensure_private=private))
     monkeypatch.setattr(hub, "push_folder", lambda *a, **k: None)
-    monkeypatch.setattr(hub, "tag_repo", lambda repo_id, tags: seen.update(tags=list(tags)))
+    monkeypatch.setattr(hub, "tag_repo", lambda repo_id, tags, **_k: seen.update(tags=list(tags)))
 
     res = runner.invoke(cli.app, _thin_argv(tmp_path, "--publish"))
     assert res.exit_code == 0, res.output
