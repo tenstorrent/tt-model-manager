@@ -25,6 +25,8 @@ tt-model check "hello" --print                      # emit the equivalent curl i
 tt-model check "a red fox" --task text-to-image -o fox.jpg   # name the task when no manifest says it
 
 tt-model check "hello" --name b                     # send it to the instance named b
+tt-model bench                                     # benchmark the running model: TTFT and TPOT over lengths x users
+tt-model bench you/mymodel --inventory engine.json # plus efficiency against its DRAM roofline, and the gates
 tt-model stop you/mymodel                          # stop the running server (SIGTERM first; container or v5/v6 bundle)
 tt-model stop you/mymodel --name b                 # stop only instance b (without --name: every instance)
 tt-model logs you/mymodel                          # container packages: show the server logs
@@ -78,6 +80,52 @@ A package with no task to go on, such as a `tt-dit-server` package whose card na
 gets only the health check; `--task` says which standard API it speaks. `--api-key` (or
 `TT_MODEL_API_KEY`) is optional: it is sent as `Authorization: Bearer <key>`, for a server
 started with authentication on.
+
+### Benchmarking it
+
+`tt-model bench` measures the model you are serving with the cx-tools v1 consistency sweep and
+gates. tt-model carries that tool as `tt_kernel.bench`, copied from its `cx-tools-v1` tag with
+the measurement, statistics and gate code unchanged. It picks the server from the list
+`tt-model ps` shows: `--url` (or `TT_MODEL_BASE_URL`) first, else the package you name, else
+the only one running, else `check`'s default URL. `--api-key` (or `TT_MODEL_API_KEY`) is sent
+with every request.
+
+- **Grid.** Prompt lengths 128, 1K, 2K, 4K, 8K, 32K and `max`, times 1, 2, 4 and 8 users.
+  `--isl` and `--users` narrow it. Without an inventory, lengths that do not fit the server's
+  context (`max_model_len`) are left out.
+- **Each cell.** Time to first token (TTFT) and time per output token (TPOT) per user, timed
+  while all users decode; greedy 128-token replies (256 from 32K); 3 repeats (`--repeats`),
+  more when they disagree; a canary run at the start and the end.
+- **Prompts.** Real text, a different excerpt for each user, sized with the server's own token
+  counter. By default the text is the served bundle's own docs and code, then the cx-tools
+  sources tt-model ships (frozen with the tool, so the default prompts do not change between
+  tt-model releases); `--prompts` points at yours (files, or directories of `.md`, `.txt`,
+  `.rst` and `.py` files).
+- **Efficiency.** `--inventory FILE` (schema `cx-inventory/1`: what the engine reads per decode
+  step, and its capacity) adds efficiency: decode floor / TPOT. The floor uses the inventory's
+  default DRAM rate, so absolute efficiencies are uncalibrated (the output says so); the gates
+  compare efficiencies, so the rate cancels out of them.
+- **Gates.** With an inventory, bench judges P1 (context), P2 (users) and J (jitter) with
+  cx-tools' own gate code. bench runs only the sweep, so P3 (arrivals), P4 (co-host) and A1 to
+  A5 (invariance) are not judged; they show N/A. Without an inventory, or with `--no-gates`, no
+  gate is judged and the output says so. A verdict is PASS, FAIL, INVALID (the measurement
+  cannot decide) or N/A, and only PASS passes. The gates need the whole grid and 3 repeats, so
+  a narrowed run is INVALID; its numbers are still shown.
+- **Perf runs.** The gates also require a perf run: a 1 Hz thermal log (`--thermal FILE`, as
+  `<job>.thermal.jsonl`) with samples in every cell. Without `--thermal` that requirement is
+  waived and the report is labelled "not a contract result". With a log that misses some cells
+  the gates are INVALID.
+
+Results go to `--out` (default `bench-<model>-<time>`): every cell with its raw event times and
+`summary.md`, plus `gates.md` when the gates were judged. Run again with the same `--out` to
+resume. On a finished run, `--json` prints the result as one strict JSON document.
+
+Exit status: 0 the run finished with no gate FAIL or INVALID, or with no gates judged; 1 a gate
+failed, or an error, which the message names; 2 a gate was INVALID and none failed (Click also
+exits 2 for a malformed command line); 5 the canary drifted more than 2% during the run; 6
+request errors (a cell kept one, or three in a row stopped the sweep); 7 `--out` could not be
+resumed: it holds a run against another server, grid, prompt set or inventory, or the new start
+canary is more than 2% off the first run's.
 
 ## Get models
 

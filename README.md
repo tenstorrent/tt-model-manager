@@ -33,6 +33,7 @@ tt-model login                       # reuses huggingface_hub's token store
 tt-model search gemma                # discover published bundles
 tt-model serve <org>/<model>         # pull and install if needed, then launch the OpenAI server
 tt-model check "hello"                # send the running model a request that suits it
+tt-model bench                        # measure it: TTFT and TPOT over prompt lengths and users
 ```
 
 New here? There is a copy-paste, end-to-end recipe per package format:
