@@ -21,6 +21,13 @@ def logout() -> None:
     hf_logout()
 
 
+def has_token() -> bool:
+    """Whether a Hugging Face token is configured locally (no network)."""
+    from huggingface_hub import get_token
+
+    return get_token() is not None
+
+
 def whoami() -> Optional[dict]:
     """Return the current HF identity, or None if not logged in."""
     from huggingface_hub import whoami as hf_whoami
