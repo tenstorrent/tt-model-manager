@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import List, Optional, Sequence
 
 from . import MANIFEST_NAME, compat, console, container, hub, localdb, oci
+from . import boot_progress
 from .boot_progress import BootTracker, _fmt_deadline, diagnose_boot, summarize
 from .build import BuildError, build_log_path, finalize, run_build, stage
 from .container_manifest import (
@@ -1330,11 +1331,17 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
         else:
             view.begin("waiting for the engine", placeholder=True)
             result = container.wait_ready(name, probe, timeout_s=ready_timeout_s,
-                                          on_line=_feed(tracker, view))
+                                          on_line=_feed(tracker, view),
+                                          stalled=boot_progress.stalled_at_device)
             if result.ready:
                 if view.active:
                     view.done()
                 view.clear()
+            elif result.stalled:
+                if not view.active:
+                    view.begin(_DEVICE_ROW)
+                view.fail(_DEVICE_ROW,
+                          f"no output for {_fmt_deadline(boot_progress.DEVICE_STALL_S)}")
 
     if detach:
         console.note(f"endpoint (once ready):  {endpoint}", marker="→")
@@ -1344,7 +1351,8 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
     assert result is not None
     if not result.ready:
         diag = diagnose_boot(tracker.evidence() or result.tail, exited=result.exited,
-                             target=what, extra_args=extra_args, timeout_s=ready_timeout_s)
+                             target=what, extra_args=extra_args, timeout_s=ready_timeout_s,
+                             stalled=result.stalled)
         raise ContainerCliError(summarize(diag, result.tail), diagnosis=diag)
 
     console.milestone(f"{what} ready  {console.fmt_duration(view.elapsed)}")
@@ -1352,6 +1360,10 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
     console.console.print(_ready_card(name, endpoint, what,
                                       card_rows(manifest, profile) if card_rows else None,
                                       openai_compatible=launcher.OPENAI_COMPATIBLE))
+
+
+#: the row a boot stuck at device open is failed on, whichever row was live
+_DEVICE_ROW = "opening Tenstorrent device"
 
 
 def _host_summary(reqs) -> Optional[str]:

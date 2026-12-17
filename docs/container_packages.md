@@ -375,6 +375,15 @@ watch stops; the container keeps booting and the card points at `tt-model logs -
 `tt-model stop`. `TT_MODEL_READY_TIMEOUT=<seconds>` changes the bound for one run
 (`TT_MODEL_READY_TIMEOUT=28800 tt-model serve you/my-model` waits 8 h).
 
+One stall ends the watch early: a boot that prints nothing for **2 minutes** right after a
+device-open line (tt-metal's `UMD` logger, `Opening user mode device driver`, `Starting
+devices in cluster`). A healthy open prints its next line within a second; chips an earlier
+run left without a reset can hold a boot there for good. The step is marked `✗ opening
+Tenstorrent device  no output for 2 min` and the card names `tt-model stop` (the stuck server
+is killed, and its chips are reset with every idle one) and then `serve` again. `deploy up`
+applies the same rule to each instance; it stops a stuck member itself, so its card says only
+how to start it again (see [multi_model.md](multi_model.md#commands)).
+
 Or split it — `tt-model pull you/my-model` moves bytes only and needs **no card**, so it can
 run on a build host; a later `serve` starts the container. Around them:
 

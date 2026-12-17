@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from tt_kernel import cli, console, container, container_cli, hub
+from tt_kernel import boot_progress, cli, console, container, container_cli, hub
 from tt_kernel.container_manifest import ContainerManifest
 from tt_kernel.manifest import Manifest
 
@@ -588,6 +588,33 @@ def test_a_still_running_container_is_not_reported_as_exited(tmp_path, monkeypat
     assert "still running" in msg and "tt-model stop org/x" in msg
 
 
+def test_a_boot_stuck_at_device_open_ends_the_wait_with_the_commands_that_clear_it(
+        tmp_path, monkeypatch, capfd):
+    """`serve` sat at "opening the Tenstorrent device" for 10 min with no hint (QuietBox 2,
+    chips an earlier run had left without a reset). The wait asks the stall rule while the log
+    is silent, and the card names the stop, which resets the chips."""
+    monkeypatch.setattr(container, "running", lambda name=None: [])
+    monkeypatch.setattr(container, "run_checked", lambda argv, **kw: None)
+    monkeypatch.setattr(container, "ensure_mount_sources", lambda m: None)
+    asked = {}
+
+    def fake_wait(name, probe, timeout_s=None, on_line=None, stalled=None):
+        asked["stalled"] = stalled
+        line = "2026-12-14 | info | UMD | Starting devices in cluster (cluster.cpp:1042)"
+        on_line(line)
+        return container.ReadyResult(False, False, [line], 130.0, stalled=True)
+
+    monkeypatch.setattr(container, "wait_ready", fake_wait)
+    m = _manifest(tmp_path)
+    with pytest.raises(container_cli.ContainerCliError) as e:
+        container_cli.serve_container(m, target="org/x")
+    assert asked["stalled"] is boot_progress.stalled_at_device
+    diag = e.value.diagnosis
+    assert "stuck at device open" in diag["cause"]
+    assert any(a.endswith("tt-model stop org/x") for a in diag["actions"])
+    assert "✗ opening Tenstorrent device  no output for 2 min" in capfd.readouterr().out
+
+
 def test_a_boot_failure_carries_a_diagnosis_for_the_card(tmp_path, monkeypatch):
     """The CLI renders a diagnosis card, not a red dump; the classifier's dict rides on
     the exception so cli.py never re-derives it."""
@@ -609,7 +636,7 @@ def _serve_with_timeout_probe(tmp_path, monkeypatch, *, ready):
     monkeypatch.setattr(container, "ensure_mount_sources", lambda m: None)
     monkeypatch.setattr(container, "port_is_free", lambda p: True)
 
-    def fake_wait(name, probe, timeout_s=None, on_line=None):
+    def fake_wait(name, probe, timeout_s=None, on_line=None, stalled=None):
         seen["timeout_s"] = timeout_s
         return container.ReadyResult(ready, False, ["still booting"], 1.0)
 
@@ -679,7 +706,7 @@ def test_serve_walks_the_boot_landmarks_and_ends_on_a_ready_card(tmp_path, monke
         "INFO:     Application startup complete.",
     ]
 
-    def fake_wait(name, probe, timeout_s=1800, on_line=None):
+    def fake_wait(name, probe, timeout_s=1800, on_line=None, stalled=None):
         for ln in lines:
             on_line(ln)
             if probe in ln:

@@ -1549,6 +1549,10 @@ def ready_timeout_s() -> int:
     return value
 
 
+#: How often ``wait_ready`` wakes on a silent log to check its deadline and ``stalled``.
+LOG_POLL_S = 5.0
+
+
 @dataclass(frozen=True)
 class ReadyResult:
     """Why the wait ended. ``ready`` alone cannot say WHY it failed, and "the server did
@@ -1558,15 +1562,18 @@ class ReadyResult:
     exited: bool           # the log stream closed => the container is gone
     tail: List[str]        # last lines seen, for a failure card
     elapsed_s: float = 0.0  # how long the wait took, for the ready line
+    stalled: bool = False  # the wait gave up on a boot stuck where ``stalled`` said
 
 
 def wait_ready(name: str, probe: str, timeout_s: int = READY_TIMEOUT_S,
-               on_line=None) -> ReadyResult:
+               on_line=None, stalled=None) -> ReadyResult:
     """Follow the container's logs until the launcher's ready line appears.
 
     ``on_line(text)`` sees every line (tqdm ``\r`` fragments arrive as separate lines:
     the pipe is read in text mode with universal newlines). It is how the caller turns
     the stream into progress without this module knowing anything about rendering.
+    ``stalled(last_line, silent_s)`` is asked while the log is silent, and ends the wait
+    when it says the boot is stuck (``boot_progress.stalled_at_device``).
 
     The default deadline is ``READY_TIMEOUT_S`` (see its comment for why it is hours, not
     minutes); callers that honour ``TT_MODEL_READY_TIMEOUT`` pass ``ready_timeout_s()``.
@@ -1599,15 +1606,22 @@ def wait_ready(name: str, probe: str, timeout_s: int = READY_TIMEOUT_S,
             lines.put(None)  # EOF sentinel: the log stream closed => the container exited
 
     threading.Thread(target=_pump, daemon=True).start()
+    last_at = started
     try:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return ReadyResult(False, False, tail[-20:], time.monotonic() - started)
             try:
-                line = lines.get(timeout=min(remaining, 5.0))
+                line = lines.get(timeout=min(remaining, LOG_POLL_S))
             except queue.Empty:
-                continue  # silent container: re-check the deadline and keep waiting
+                # silent container: re-check the deadline and keep waiting, unless stuck
+                if stalled is not None and stalled(tail[-1] if tail else "",
+                                                   time.monotonic() - last_at):
+                    return ReadyResult(False, False, tail[-20:], time.monotonic() - started,
+                                       stalled=True)
+                continue
+            last_at = time.monotonic()
             if line is None:
                 # EOF: the container exited before the probe appeared. The reason is in
                 # what it printed on the way out, so hand that back rather than a bare

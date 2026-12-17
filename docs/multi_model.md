@@ -87,3 +87,7 @@ tt-model deploy down examples/deploy/gptoss-2x-p150x2.yaml         # stop all
 start or to become ready, `up` stops the whole deployment, so you never get half of it.
 This holds for any start error and for Ctrl-C while it waits. `--keep-going` keeps the instances
 that did come up, stops the ones that did not (even one still booting at the deadline), and exits 1.
+Either way a member that timed out or stuck at device open is stopped before its card is shown,
+and the card says how to start it again: `deploy up` with the same file, or, after `--keep-going`,
+a `tt-model serve --name <instance>` on the chips and port it had (a bare `tt-model stop <model>`
+would stop every instance of that model, the kept ones too).

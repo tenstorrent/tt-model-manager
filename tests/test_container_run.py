@@ -769,6 +769,37 @@ def test_reached_ready_without_docker_assumes_ready(real_reached_ready, monkeypa
     assert container.reached_ready("c", "x") is True
 
 
+def _follow(monkeypatch, script):
+    """``docker logs --follow`` replaced by a real child running ``script``."""
+    import subprocess as sp
+
+    real = sp.Popen
+    monkeypatch.setattr(container.subprocess, "Popen",
+                        lambda argv, **kw: real(["sh", "-c", script], **kw))
+    monkeypatch.setattr(container, "LOG_POLL_S", 0.05)
+
+
+def test_wait_ready_gives_up_on_a_boot_the_stall_rule_calls_stuck(monkeypatch):
+    _follow(monkeypatch, "echo 'info | UMD | Starting devices in cluster'; exec sleep 30")
+    seen = []
+
+    def stalled(last, silent):
+        seen.append(last)
+        return silent > 0.2
+    res = container.wait_ready("c", "Application startup complete", timeout_s=20,
+                               stalled=stalled)
+    assert res.stalled and not res.ready and not res.exited
+    assert res.tail == ["info | UMD | Starting devices in cluster"]
+    assert set(seen) == {"info | UMD | Starting devices in cluster"}
+    assert res.elapsed_s < 10
+
+
+def test_wait_ready_without_a_stall_rule_waits_out_its_deadline(monkeypatch):
+    _follow(monkeypatch, "echo 'info | UMD | Starting devices in cluster'; exec sleep 30")
+    res = container.wait_ready("c", "ready", timeout_s=1)
+    assert not res.stalled and not res.ready and not res.exited
+
+
 def test_a_sigkilled_container_triggers_a_mesh_reset(monkeypatch):
     """137 means the grace period expired: the mesh was never closed, eth cores are
     dirty, and the NEXT boot fails unless it is reset now."""

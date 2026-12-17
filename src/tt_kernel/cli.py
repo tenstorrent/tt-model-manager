@@ -3067,7 +3067,7 @@ def deploy_up(
     _plan_table(placements)
     if print_only:
         return
-    from .boot_progress import diagnose_boot, summarize
+    from .boot_progress import diagnose_boot, stalled_at_device, summarize
 
     started, failed, not_ready = [], [], []
     rolled_back = False
@@ -3094,12 +3094,15 @@ def deploy_up(
                 try:
                     waits = {pool.submit(container.wait_ready, p.container,
                                          launcher_for(p.manifest.container.kind).ready_probe(p.manifest),
-                                         timeout_s=timeout): p for p in started}
+                                         timeout_s=timeout, stalled=stalled_at_device): p
+                             for p in started}
                     for fut in as_completed(waits):
                         p, res = waits[fut], fut.result()
                         if res.ready:
                             continue
-                        diag = diagnose_boot(res.tail, exited=res.exited, target=p.instance.model)
+                        diag = diagnose_boot(res.tail, exited=res.exited, target=p.instance.model,
+                                             stalled=res.stalled,
+                                             rerun=_deploy_rerun(file, p, keep_going))
                         failed.append((p, summarize(diag, res.tail)))
                         not_ready.append(p)
                         if not keep_going:
@@ -3118,20 +3121,39 @@ def deploy_up(
         if not rolled_back:
             _deploy_rollback(started)
         raise
+    if keep_going:   # keep what came up, not what is still booting; stopped before its card
+        _deploy_rollback(not_ready)
     for p, why in failed:
-        console.note(f"{p.instance.name}: {why}", marker="✗", style="error")
+        first, *rest = why.splitlines()
+        console.note(f"{p.instance.name}: {first}", marker="✗", style="error")
+        for line in rest:   # prose wraps under its indent; a command or log line stays whole
+            text = line.lstrip()
+            depth = len(line) - len(text)
+            if depth > 2:
+                console.note(" " * (depth - 2) + text, marker="", style="muted", wrap=False)
+            else:
+                console.hint(text, indent=depth + 2)
     if failed and not keep_going:
         if not rolled_back:
             _deploy_rollback(started)
         raise _err(f"{dep.name}: {', '.join(p.instance.name for p, _ in failed)} did not come up; "
                    "stopped the deployment (pass --keep-going to keep the instances that did)")
-    _deploy_rollback(not_ready)   # --keep-going keeps what came up, not what is still booting or broken
     ready = [p for p in started if p not in not_ready]
     console.milestone(f"{dep.name}: {len(ready)} of {len(placements)} instance(s) ready")
     _plan_table(ready)
     if failed:
         raise _err(f"{dep.name}: {', '.join(p.instance.name for p, _ in failed)} did not come up and "
                    "were stopped; kept the rest (--keep-going)")
+
+
+def _deploy_rerun(file: str, p, keep_going: bool) -> str:
+    """How to start an instance again once ``deploy up`` has stopped it: the whole deployment,
+    or, with --keep-going (the others still run), only this instance, where it was placed."""
+    if not keep_going:
+        return shlex.join(["tt-model", "deploy", "up", file])
+    return shlex.join(["tt-model", "serve", "--name", p.instance.name, "--profile", p.profile,
+                       "--device-id", ",".join(map(str, p.chips)), "--port", str(p.port),
+                       p.instance.model, *p.instance.args])
 
 
 def _deploy_rollback(started) -> None:
