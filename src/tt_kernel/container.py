@@ -138,9 +138,15 @@ def is_local_address(ip: str) -> bool:
 
 def bridge_gateway() -> Optional[str]:
     """The default bridge's gateway on this host: what ``host.docker.internal`` names from
-    inside a container. None without docker, or when it is not a local address (rootless)."""
-    out = run_or_empty(["docker", "network", "inspect", "bridge", "--format",
-                        "{{range .IPAM.Config}}{{.Gateway}} {{end}}"])
+    inside a container. None when docker is missing or unreachable (``serve --print`` runs
+    anywhere), or when it is not a local address (rootless)."""
+    if shutil.which("docker") is None:
+        return None
+    try:
+        out = run_or_empty(["docker", "network", "inspect", "bridge", "--format",
+                            "{{range .IPAM.Config}}{{.Gateway}} {{end}}"])
+    except OSError:
+        return None
     return next((ip for ip in out.split() if ":" not in ip and is_local_address(ip)), None)
 
 

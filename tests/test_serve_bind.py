@@ -85,6 +85,7 @@ def test_bridge_gateway_reads_dockers_bridge_and_keeps_only_a_local_ipv4(monkeyp
         seen["argv"] = argv
         return "fd00::1 172.17.0.1 \n"
     monkeypatch.setattr(container, "bridge_gateway", _REAL_BRIDGE_GATEWAY)
+    monkeypatch.setattr(container.shutil, "which", lambda *_: "/usr/bin/docker")
     monkeypatch.setattr(container, "run_or_empty", fake)
     monkeypatch.setattr(container, "is_local_address", lambda ip: ip == "172.17.0.1")
     assert container.bridge_gateway() == "172.17.0.1"
@@ -92,8 +93,35 @@ def test_bridge_gateway_reads_dockers_bridge_and_keeps_only_a_local_ipv4(monkeyp
     # rootless docker: the namespace's 172.17.0.1 is no address of the host
     monkeypatch.setattr(container, "is_local_address", lambda ip: False)
     assert container.bridge_gateway() is None
-    monkeypatch.setattr(container, "run_or_empty", lambda argv: "")   # no docker
+    monkeypatch.setattr(container, "run_or_empty", lambda argv: "")   # daemon unreachable
     assert container.bridge_gateway() is None
+
+
+def _no_docker_binary(monkeypatch, which):
+    """No docker binary: ``shutil.which`` finds none, or (``which`` set) it names one that
+    is gone by the time it runs. Either way ``_run`` raises instead of returning non-zero."""
+    def boom(argv, **kw):
+        raise FileNotFoundError(2, "No such file or directory", argv[0])
+    monkeypatch.setattr(container, "_run", boom)
+    monkeypatch.setattr(container.shutil, "which", lambda *_: which)
+    monkeypatch.setattr(container, "bridge_gateway", _REAL_BRIDGE_GATEWAY)
+
+
+@pytest.mark.parametrize("which", [None, "/usr/bin/docker"])
+def test_bridge_gateway_without_a_docker_binary_is_none(monkeypatch, which):
+    _no_docker_binary(monkeypatch, which)
+    assert container.bridge_gateway() is None
+
+
+@pytest.mark.parametrize("which", [None, "/usr/bin/docker"])
+def test_print_works_on_a_host_with_no_docker_binary(tmp_path, monkeypatch, capsys, which):
+    """`--print` composes a command for any host, docker or not; with no docker there is no
+    bridge gateway, so loopback only."""
+    _no_docker_binary(monkeypatch, which)
+    container_cli.serve_container(_manifest(tmp_path), print_only=True)
+    argv = shlex.split(capsys.readouterr().out.strip())
+    assert argv[:2] == ["docker", "run"]
+    assert _published(argv) == ["127.0.0.1:20000:20000"]
 
 
 def test_is_local_address():
