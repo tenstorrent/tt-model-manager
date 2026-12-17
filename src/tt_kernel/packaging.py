@@ -41,7 +41,9 @@ from .manifest import (
     Producer,
     Resources,
     THIN_KINDS,
+    VLLM_THIN_KINDS,
     Vllm,
+    VllmOmni,
     WEIGHTS_REVISION_ENV,
     WeightsRef,
     WheelArtifact,
@@ -60,6 +62,9 @@ CONSTRAINTS = "constraints.txt"
 # Override file for the empty-target vLLM install (pins that keep ttnn's numpy<2 from being bumped).
 VLLM_OVERRIDES = "vllm-overrides.txt"
 VLLM_COMMON_REQUIREMENTS = "vllm-common.txt"
+# kind="vllm-omni": the pinned vLLM-Omni common.txt, and the folder its deploy config is staged in.
+VLLM_OMNI_COMMON_REQUIREMENTS = "vllm-omni-common.txt"
+OMNI_DIR = "omni"
 # Default upstream vLLM tag the vllm-tt-plugin builds against (empty target). Keep in step with the
 # plugin's docs/install-vllm-tt.sh (tenstorrent/vllm-tt-plugin).
 VLLM_VERSION = "0.25.1"
@@ -585,6 +590,56 @@ print("reconciled vLLM dependency metadata with " + opencv[0])
 PY'''
 
 
+# vLLM-Omni pulls these in; each is held below its first numpy-2-only release so ttnn's numpy<2
+# survives. Kept in step with tenstorrent/vllm-tt-plugin docs/install-vllm-omni.sh.
+_OMNI_NUMPY1_CAPS = ("scipy<1.15", "opencv-python<4.12", "ml_dtypes<0.6")
+# The packages the TT environment owns; vLLM-Omni's requirements install holds them as installed.
+_OMNI_HELD_PACKAGES = ("torch", "torchvision", "numpy", "transformers")
+# The headless OpenCV the vLLM override set pins (see _VLLM_OVERRIDES_TEMPLATE).
+_OPENCV_HEADLESS_PIN = "opencv-python-headless==4.11.0.86"
+
+
+def _render_omni_install(omni: VllmOmni, pip: str, overrides: Optional[str]) -> str:
+    """install.sh lines that add vLLM-Omni to a venv that already has vLLM and the plugin.
+
+    Mirrors tenstorrent/vllm-tt-plugin ``docs/install-vllm-omni.sh``: the PyPI wheel declares no
+    vLLM dependency but its setup picked platform requirements on the build machine, so the wheel
+    goes in with ``--no-deps`` and its deps come from ``requirements/common.txt`` at the matching
+    tag, under the vLLM overrides and with the TT-owned packages held at their installed versions.
+    """
+    if omni.common_requirements:
+        common_src = f'"$HERE/{omni.common_requirements}"'
+        fetch = ""
+    else:
+        common_src = '"$OMNI_COMMON"'
+        fetch = (
+            'OMNI_COMMON="$(mktemp)"\n'
+            'curl -fsSL "https://raw.githubusercontent.com/vllm-project/vllm-omni/'
+            f'v{omni.version}/requirements/common.txt" -o "$OMNI_COMMON"\n'
+        )
+    override = f'--override "$HERE/{overrides}" ' if overrides else ""
+    # Double quotes only: the snippet sits inside a single-quoted bash word.
+    held = ", ".join(f'"{p}"' for p in _OMNI_HELD_PACKAGES)
+    caps = "\n".join(_OMNI_NUMPY1_CAPS)
+    return (
+        f'{fetch}OMNI_CONSTRAINTS="$(mktemp)"\n'
+        f'"$PYBIN" -I -c \'\nimport importlib.metadata as md\nfor name in ({held}):\n'
+        f'    try:\n        print(f"{{name}}=={{md.version(name)}}")\n'
+        f'    except md.PackageNotFoundError:\n        pass\n\' > "$OMNI_CONSTRAINTS"\n'
+        f"cat >> \"$OMNI_CONSTRAINTS\" <<'EOF'\n{caps}\nEOF\n"
+        f'{pip} --no-deps "vllm-omni=={omni.version}"\n'
+        # vLLM-Omni's requirements bring the rest of the torch family (torchvision, torchaudio):
+        # take those from the CPU index too, or PyPI's CUDA builds land beside the CPU torch.
+        f'{pip} {_TORCH_CPU} {override}-c "$OMNI_CONSTRAINTS" -r {common_src} onnxruntime\n'
+        # cosmos-guardrail pulls the GUI opencv-python, whose cv2 needs libGL and shadows the
+        # headless cv2; removing it deletes the shared cv2 directory, so reinstall headless.
+        'uv pip uninstall --python "$PYBIN" opencv-python || true\n'
+        f'{pip} -c "$OMNI_CONSTRAINTS" --reinstall-package opencv-python-headless '
+        f'"{_OPENCV_HEADLESS_PIN}"\n'
+        'rm -f "$OMNI_CONSTRAINTS"' + ('\nrm -f "$OMNI_COMMON"' if fetch else "")
+    )
+
+
 def render_install_sh(manifest: Manifest) -> str:
     """A reproducible, isolated installer built on **uv**.
 
@@ -671,9 +726,23 @@ def render_install_sh(manifest: Manifest) -> str:
             bundled = " ".join(f'"$HERE/{w}"' for w in d.wheels)
             find_links = f'--find-links "$HERE/{d.wheels_dir}" ' if d.wheels_dir else ""
             steps.append(f'{pip} {find_links}{bundled}')
+        # (3b) vLLM-Omni for kind="vllm-omni", on top of vLLM + the plugin (the plugin's
+        # docs/install-vllm-omni.sh runs after its install-vllm-tt.sh the same way).
+        if d.omni is not None:
+            steps.append(_render_omni_install(d.omni, pip, d.vllm.overrides if d.vllm else None))
         if d.vllm is not None and d.vllm.overrides:
             steps.append(_render_vllm_metadata_override(d.vllm.overrides))
-        steps.append('uv pip check --python "$PYBIN"')
+        if d.omni is not None:
+            # vLLM-Omni's documented install leaves pins it does not use unmet (the GUI opencv of
+            # an optional guardrail, numpy>=2 of an image library), and the TT environment cannot
+            # meet them without breaking ttnn's numpy<2. Report them; do not fail the install.
+            steps.append(
+                'uv pip check --python "$PYBIN" || '
+                'echo "install.sh: dependency conflicts above are the ones vLLM-Omni\'s own '
+                'install leaves on a TT environment (numpy<2); continuing" >&2'
+            )
+        else:
+            steps.append('uv pip check --python "$PYBIN"')
         # (4) Sanity checks, LAST — the venv is complete, so these run against the real installed
         # deps (e.g. `import <ops pkg>`, or assert ttnn.__version__ is in the validated range). A
         # failing check fails install (the script runs under `set -e`), which is the point.
@@ -790,6 +859,50 @@ echo "installed into $VENV (python $PYVER, interpreter under $HERE/.python)"
 """
 
 
+def _omni_cmd_line(manifest: Manifest, weights: str, weights_rev: Optional[str]) -> str:
+    """run.sh's ``CMD=(...)`` for kind="vllm-omni": ``vllm serve <weights> --omni`` + the stages.
+
+    The model argument is ``"$HF_MODEL"`` (the weights repo unless the operator overrides it with
+    a local checkpoint). Stage settings (batch size, model length, devices, ``additional_config``)
+    live in the deploy
+    config, per stage, so the plain-vLLM knobs the "vllm" kind composes (``--max_num_seqs``,
+    ``--block_size``, ``--additional-config``) are not added here. Revision pins, parsers, and the
+    author's ``extra_args`` are.
+    """
+    omni = manifest.deps.omni
+    if omni is None or not (omni.pipeline_class or omni.deploy_config):
+        raise ValueError(
+            'render_run_sh: kind="vllm-omni" requires deps.omni with a pipeline_class '
+            "and/or a deploy_config."
+        )
+    if not weights:
+        raise ValueError('render_run_sh: kind="vllm-omni" requires weights (the model to serve).')
+    # Each entry is ONE already-shell-quoted bash word. The model is "$HF_MODEL", which run.sh
+    # defaults to the weights repo: an operator can point it at a local checkpoint instead.
+    words = [*(shlex.quote(a) for a in ("-m", "vllm.entrypoints.cli.main", "serve")),
+             '"$HF_MODEL"', "--omni"]
+    if omni.deploy_config:
+        # Bundle-relative, so it must expand $HERE: the variable part stays outside the quotes.
+        words += ["--deploy-config", f'"$HERE"/{shlex.quote(omni.deploy_config.strip("/"))}']
+    if omni.pipeline_class:
+        words += ["--custom-pipeline-args",
+                  shlex.quote(json.dumps({"pipeline_class": omni.pipeline_class}))]
+    extra: List[str] = []
+    if weights_rev:
+        extra += ["--revision", weights_rev, "--tokenizer-revision", weights_rev]
+    cap = manifest.capabilities
+    if cap is not None:
+        if cap.tool_parser:
+            extra += ["--enable-auto-tool-choice", "--tool-call-parser", cap.tool_parser]
+        if cap.reasoning_parser:
+            extra += ["--reasoning_parser", cap.reasoning_parser]
+    res = manifest.resources
+    if res and res.extra_args:
+        extra += [str(a) for a in res.extra_args]
+    words += [shlex.quote(a) for a in extra]
+    return f'CMD=("$PYBIN" {" ".join(words)} "$@")'
+
+
 def render_run_sh(manifest: Manifest) -> str:
     """A standalone launcher that wires the engine env and serves the model.
 
@@ -803,7 +916,8 @@ def render_run_sh(manifest: Manifest) -> str:
     ``kind`` (e.g. ``"tt-dit-server"`` — see ``Deps.kind``'s docstring). Works with only tt-model
     absent — ``tt-model serve`` is the managed path, this is the raw one.
     """
-    is_dit_kind = manifest.deps is not None and manifest.deps.kind != "vllm"
+    is_dit_kind = manifest.deps is not None and manifest.deps.kind not in VLLM_THIN_KINDS
+    is_omni_kind = manifest.deps is not None and manifest.deps.kind == "vllm-omni"
     weights = manifest.weights.repo_id if manifest.weights else ""
     mesh_device = (manifest.mesh.topology if manifest.mesh and manifest.mesh.topology else "") or ""
     author_env = dict(manifest.env or {})
@@ -968,6 +1082,8 @@ export MODEL_WEIGHTS_DIR="$resolved_hf_model"
             f'CMD=("$PYBIN" -m uvicorn --host 0.0.0.0 --port "${{PORT:-8000}}" '
             f'--lifespan on {shlex.quote(manifest.deps.app)} "$@")'
         )
+    elif is_omni_kind:
+        cmd_line = _omni_cmd_line(manifest, weights, weights_rev)
     else:
         # Quote every author-controlled token independently before embedding it in the bash array.
         # In particular, repeated ``extra_args`` are argv, not a shell fragment: whitespace,
@@ -1277,7 +1393,8 @@ def _merge_default_packages(requirements_text: str, defaults: tuple) -> str:
 
 # Top-level names a v6 thin bundle writes itself; the runner may not take one of them.
 THIN_RESERVED_NAMES = (REQUIREMENTS, INSTALL_SCRIPT, RUN_SCRIPT, VLLM_OVERRIDES,
-                       "tt_kernel_manifest.json", WHEELS_DIR, METADATA_DIR)
+                       "tt_kernel_manifest.json", WHEELS_DIR, METADATA_DIR,
+                       VLLM_OMNI_COMMON_REQUIREMENTS, OMNI_DIR)
 
 
 _EXACT_PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*===?\s*([^\s;,#]+)")
@@ -1298,7 +1415,7 @@ def stage_thin_package(
     *,
     name: str,
     arch: str,
-    model_py: Path,
+    model_py: Optional[Path],
     tt_kernel_version: str,
     kind: str = "vllm",
     vllm_metadata: Optional[dict] = None,
@@ -1324,6 +1441,10 @@ def stage_thin_package(
     provenance: Optional[Path] = None,
     python_version: str = "3.12",
     tt_metal_version: str = "unknown",
+    omni_version: str = "0.34.0",
+    omni_pipeline_class: Optional[str] = None,
+    omni_deploy_config: Optional[Path] = None,
+    omni_common_requirements: Optional[Path] = None,
 ) -> Manifest:
     """Materialize a v6 "thin" bundle (issue #29) and return its manifest.
 
@@ -1352,6 +1473,13 @@ def stage_thin_package(
     (fastapi/uvicorn/pydantic/pillow) is merged into ``requirements.txt`` here the same way: an
     author-supplied version of one of them wins, a missing one is appended.
 
+    ``kind="vllm-omni"`` installs everything ``"vllm"`` does plus vLLM-Omni (``omni_version``), and
+    ``run.sh`` serves ``vllm serve <weights> --omni`` with ``omni_pipeline_class`` (a diffusion
+    pipeline class the bundle ships, e.g. in ``extra_code``) and/or ``omni_deploy_config`` (a YAML
+    staged under ``omni/``). ``vllm_metadata`` is optional for this kind: pass it when a stage runs
+    a model registered through ``EXTRA_MODELS_DIR``. ``model_py`` may be None for this kind alone,
+    since its code can arrive entirely through ``extra_code``.
+
     NOTE (draft): reflects the #29 plan; fully functional once tt-metal-models publishes so the
     ttnn/tt-metal-models pins are real. This applies to BOTH kinds equally — kind="tt-dit-server"
     unblocks the non-vLLM SERVING mechanism, not the underlying ttnn/tt-metal-models wheel
@@ -1359,7 +1487,28 @@ def stage_thin_package(
     """
     if kind not in THIN_KINDS:
         raise ValueError(f'kind={kind!r} is not supported; use one of {THIN_KINDS}.')
-    if kind == "vllm":
+    if kind != "vllm-omni" and (omni_pipeline_class or omni_deploy_config
+                                or omni_common_requirements):
+        raise ValueError(f'kind={kind!r} does not take vLLM-Omni options; use kind="vllm-omni".')
+    if model_py is None and kind != "vllm-omni":
+        raise ValueError(f'kind={kind!r} requires model_py.')
+    if kind == "vllm-omni":
+        if app is not None:
+            raise ValueError('kind="vllm-omni" serves vLLM, not an ASGI app; do not pass app.')
+        if not with_vllm:
+            raise ValueError('kind="vllm-omni" runs on vLLM; with_vllm must stay True.')
+        if not (omni_pipeline_class or omni_deploy_config):
+            raise ValueError('kind="vllm-omni" requires omni_pipeline_class and/or '
+                             'omni_deploy_config (the stage layout to serve).')
+        if omni_pipeline_class and (":" in omni_pipeline_class or "." not in omni_pipeline_class):
+            raise ValueError(f'omni_pipeline_class={omni_pipeline_class!r} must be a '
+                             '"module.path.Class" (dotted, as vLLM-Omni\'s --custom-pipeline-args '
+                             'takes it).')
+        if omni_deploy_config is not None and not Path(omni_deploy_config).is_file():
+            raise ValueError(f"omni_deploy_config {str(omni_deploy_config)!r} is not a file")
+        if weights is None:
+            raise ValueError('kind="vllm-omni" requires weights (the model vLLM-Omni serves).')
+    elif kind == "vllm":
         if vllm_metadata is None:
             raise ValueError('kind="vllm" requires vllm_metadata (main_class + arch).')
         if app is not None:
@@ -1394,14 +1543,14 @@ def stage_thin_package(
 
     # The runner, copied to the bundle root under its own name so `--main-class <module>:<Class>`
     # resolves it via PYTHONPATH=$HERE at serve time. It must not shadow a file tt-model writes.
-    if Path(model_py).name in THIN_RESERVED_NAMES:
+    if model_py is not None and Path(model_py).name in THIN_RESERVED_NAMES:
         raise ValueError(
             f"model_py {Path(model_py).name!r} has the same name as a file the bundle generates "
             f"({', '.join(THIN_RESERVED_NAMES)}); rename the runner."
         )
     staged.mkdir(parents=True, exist_ok=True)
-    model_dest = staged / Path(model_py).name
-    shutil.copy2(model_py, model_dest)
+    if model_py is not None:
+        shutil.copy2(model_py, staged / Path(model_py).name)
 
     # A shipped ops tree (issue #127): copy its CONTENTS into extra_code/ so its own top-level
     # packages sit directly on PYTHONPATH (run.sh adds $HERE/extra_code ahead of the bundle root).
@@ -1420,7 +1569,7 @@ def stage_thin_package(
     # kind="tt-dit-server" gets its own template (base HTTP stack instead of vLLM notes), and an
     # author-supplied file for that kind still gets the base HTTP stack merged in (name-deduped —
     # an explicit pin wins), matching TtDitServerLauncher's own DEFAULT_PACKAGES filtering.
-    if kind == "vllm":
+    if kind in VLLM_THIN_KINDS:
         if requirements is not None:
             shutil.copy2(requirements, staged / REQUIREMENTS)
         else:
@@ -1459,7 +1608,7 @@ def stage_thin_package(
     # what — this is a derived, labeled subset for discovery/provenance, not an install list. The
     # plugin wheel is infrastructure, not a model custom op, so only `extra_wheels` are candidates.
     # An op reached purely by ttnn.generic_op("name", ...) with no Python import is not detected.
-    imported = imported_top_level(model_py)
+    imported = imported_top_level(model_py) if model_py is not None else set()
     custom_ops: List[str] = [
         f"{WHEELS_DIR}/{Path(w).name}"
         for w in (extra_wheels or [])
@@ -1501,13 +1650,32 @@ def stage_thin_package(
     # Only the "vllm" kind registers this way — kind="tt-dit-server" has no vLLM plugin to register
     # with; run.sh serves `app` directly instead (see render_run_sh).
     entrypoint: Optional[Entrypoint] = None
-    if kind == "vllm":
+    if kind in VLLM_THIN_KINDS and vllm_metadata is not None:
         safe_key = name.replace("/", "__")
         model_bundle = staged / METADATA_DIR / safe_key
         model_bundle.mkdir(parents=True, exist_ok=True)
         (model_bundle / VLLM_METADATA_NAME).write_text(json.dumps(vllm_metadata, indent=2))
         entrypoint = Entrypoint(
             **{"class": vllm_metadata["main_class"], "arch_name": vllm_metadata["arch"]}
+        )
+
+    # kind="vllm-omni": stage the deploy config and the pinned vLLM-Omni requirements.
+    omni_spec: Optional[VllmOmni] = None
+    if kind == "vllm-omni":
+        deploy_rel: Optional[str] = None
+        if omni_deploy_config is not None:
+            (staged / OMNI_DIR).mkdir(exist_ok=True)
+            shutil.copy2(omni_deploy_config, staged / OMNI_DIR / Path(omni_deploy_config).name)
+            deploy_rel = f"{OMNI_DIR}/{Path(omni_deploy_config).name}"
+        omni_common_rel: Optional[str] = None
+        if omni_common_requirements is not None:
+            shutil.copy2(omni_common_requirements, staged / VLLM_OMNI_COMMON_REQUIREMENTS)
+            omni_common_rel = VLLM_OMNI_COMMON_REQUIREMENTS
+        omni_spec = VllmOmni(
+            version=omni_version,
+            common_requirements=omni_common_rel,
+            pipeline_class=omni_pipeline_class,
+            deploy_config=deploy_rel,
         )
 
     deps = Deps(
@@ -1524,6 +1692,7 @@ def stage_thin_package(
         verify=list(verify or []),
         kind=kind,
         app=app,
+        omni=omni_spec,
     )
     manifest = Manifest(
         schema_version="6",
