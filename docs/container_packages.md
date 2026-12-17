@@ -361,7 +361,8 @@ landmarks parsed out of the container log — never the log itself:
 A percentage appears only where the log states a real total (weight shards, per-layer KV
 allocation); everything else shows its running time. When the server reports ready the list
 is erased and replaced by one `✓ you/my-model ready  4m 12s` line and a card with the
-endpoint, a `tt-model check` example, and the `logs`/`stop` hints. A boot that fails leaves
+endpoint, a `tt-model check` example, who can reach it (this machine only, unless `--bind`
+opened it: see [cli.md](cli.md#run-a-model)), and the `logs`/`stop` hints. A boot that fails leaves
 the list in place, marks the step it died in, and renders a diagnosis card (the cause,
 one log line of evidence, what to try) instead of dumping the log. `-v` keeps every row;
 a piped run prints each row once with no escape codes. Pass `--detach` to return as soon
@@ -521,7 +522,9 @@ are `HF_HOME`/`HF_TOKEN`, both overridable, so `--print` and tests are determini
   container's identity there does not carry the host user's supplementary groups.
 - `--ipc host`, `--volume <hf>:/hf`, `--volume <cache>:/cache` (the JIT kernel/trace cache,
   so the ~10 min first compile is paid once), `--volume <weights>:/weight-cache` with
-  `TT_DIT_CACHE_DIR` pointing at it, `--publish <port>:<port>`, and the profile's env.
+  `TT_DIT_CACHE_DIR` pointing at it, `--publish 127.0.0.1:<port>:<port>` (plus the docker
+  bridge gateway, so other containers on the host reach it as `host.docker.internal`; `serve
+  --bind 0.0.0.0` publishes `<port>:<port>` on every interface instead), and the profile's env.
   `HF_TOKEN` is passed by name only so its value never enters an argv `--print`/`ps`
   would leak.
 

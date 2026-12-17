@@ -122,7 +122,7 @@ def test_compose_run_publishes_every_member_port(manifest, tmp_path):
                                  device_ids=[0, 1, 2, 3], hf_home_dir=tmp_path, cache_dir=tmp_path,
                                  weight_cache_dir=tmp_path, tensor_cache_dir=tmp_path)
     published = [argv[i + 1] for i, a in enumerate(argv) if a == "--publish"]
-    assert published == ["21000:21000", "21001:21001", "21002:21002"]
+    assert published == ["127.0.0.1:21000:21000", "127.0.0.1:21001:21001", "127.0.0.1:21002:21002"]
 
 
 @pytest.mark.parametrize("runtime, match", [
