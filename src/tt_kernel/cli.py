@@ -740,12 +740,28 @@ def package(
              short_help="[BETA — unsupported] Package a v6 thin bundle (model.py + pip pins).")
 def package_thin(
     repo_id: Optional[str] = typer.Argument(None, help="HF target namespace/name (omit + --out to stage only)."),
-    model_py: str = typer.Option(..., "--model-py", help="Path to the model.py / run.py runner."),
+    model_py: Optional[str] = typer.Option(
+        None, "--model-py", help="Path to the model.py / run.py runner. Required except for "
+        "--kind vllm-omni, whose code can ship entirely through --extra-code."),
     kind: str = typer.Option(
         "vllm", "--kind", help='Serving front end run.sh launches: "vllm" (default; needs '
-        '--metadata or --arch-name/--main-class) or "tt-dit-server" (no tokens/KV-cache/'
+        '--metadata or --arch-name/--main-class), "tt-dit-server" (no tokens/KV-cache/'
         "continuous batching — needs --app instead, serves it directly with uvicorn; matches "
-        "the same-named v5.1 CONTAINER kind)."),
+        'the same-named v5.1 CONTAINER kind) or "vllm-omni" (vllm serve --omni through the '
+        "plugin's vLLM-Omni stages — needs --omni-pipeline-class and/or --omni-deploy-config)."),
+    omni_pipeline_class: Optional[str] = typer.Option(
+        None, "--omni-pipeline-class", help='--kind vllm-omni: the diffusion pipeline class '
+        '("module.path.Class") run.sh passes as --custom-pipeline-args. Ship its code with '
+        "--extra-code or --model-py."),
+    omni_deploy_config: Optional[str] = typer.Option(
+        None, "--omni-deploy-config", help="--kind vllm-omni: a vLLM-Omni deploy config (YAML) "
+        "staged under omni/ and passed as --deploy-config, e.g. the plugin's tt_llm pipeline."),
+    omni_version: str = typer.Option(
+        "0.34.0", "--omni-version", help="--kind vllm-omni: the vllm-omni release to install "
+        "(aligned with --vllm-version)."),
+    omni_common_requirements: Optional[str] = typer.Option(
+        None, "--omni-common-requirements", help="--kind vllm-omni: pinned copy of vLLM-Omni's "
+        "requirements/common.txt, staged so installation does not fetch it from the tag."),
     asgi_app: Optional[str] = typer.Option(
         None, "--app", help='"module:attribute" ASGI target run.sh serves with uvicorn. '
         'Required for --kind tt-dit-server; not used by --kind vllm.'),
@@ -863,16 +879,50 @@ def package_thin(
     if repo_id is None and summary_text and not readme:
         raise _err("--summary needs a target repo_id (to write on push) or --readme "
                    "(to embed into the staged README.md).")
-    model_path = Path(model_py).expanduser()
-    if not model_path.is_file():
-        raise _err(f"--model-py {model_py!r} is not a file.")
-    if model_path.name in packaging.THIN_RESERVED_NAMES:
-        raise _err(f"--model-py {model_path.name!r} has the same name as a file the bundle "
-                   "generates; rename the runner.")
     if kind not in THIN_KINDS:
         raise _err(f"--kind {kind!r} is not supported; use one of {THIN_KINDS}.")
+    model_path: Optional[Path] = None
+    if model_py is None:
+        if kind != "vllm-omni":
+            raise _err(f"--kind {kind} needs --model-py (the runner).")
+    else:
+        model_path = Path(model_py).expanduser()
+        if not model_path.is_file():
+            raise _err(f"--model-py {model_py!r} is not a file.")
+        if model_path.name in packaging.THIN_RESERVED_NAMES:
+            raise _err(f"--model-py {model_path.name!r} has the same name as a file the bundle "
+                       "generates; rename the runner.")
+    if kind != "vllm-omni" and (omni_pipeline_class or omni_deploy_config
+                                or omni_common_requirements):
+        raise _err("--omni-* options are for --kind vllm-omni.")
     vmeta: Optional[dict] = None
-    if kind == "vllm":
+    if kind == "vllm-omni":
+        if asgi_app:
+            raise _err("--app is only used by --kind tt-dit-server; --kind vllm-omni serves vLLM.")
+        if not with_vllm:
+            raise _err("--kind vllm-omni runs on vLLM; drop --no-vllm.")
+        if not (omni_pipeline_class or omni_deploy_config):
+            raise _err("--kind vllm-omni needs --omni-pipeline-class and/or --omni-deploy-config "
+                       "(the stages to serve).")
+        if omni_pipeline_class and (":" in omni_pipeline_class or "." not in omni_pipeline_class):
+            raise _err(f"--omni-pipeline-class {omni_pipeline_class!r} must be a dotted "
+                       '"module.path.Class", e.g. "my_pkg.pipeline.MyPipeline".')
+        for label, value in (("--omni-deploy-config", omni_deploy_config),
+                             ("--omni-common-requirements", omni_common_requirements)):
+            if value and not Path(value).expanduser().is_file():
+                raise _err(f"{label} {value!r} is not a file.")
+        if not weights:
+            raise _err("--kind vllm-omni needs --weights (the model vLLM-Omni serves).")
+        # Optional here: only a stage that loads an EXTRA_MODELS_DIR model needs registering.
+        if metadata:
+            vmeta = json.loads(Path(metadata).expanduser().read_text())
+            if not vmeta.get("arch") or not vmeta.get("main_class"):
+                raise _err(f"{metadata} must set both 'arch' and 'main_class'.")
+        elif arch_name and main_class:
+            vmeta = {"arch": arch_name, "main_class": main_class}
+        elif arch_name or main_class:
+            raise _err("--arch-name and --main-class go together.")
+    elif kind == "vllm":
         if asgi_app:
             raise _err("--app is only used by non-vllm kinds; --kind vllm does not take one.")
         if metadata:
@@ -949,7 +999,8 @@ def package_thin(
     ):
         if path is not None and not path.is_file():
             raise _err(f"{label} {str(path)!r} is not a file.")
-    bundle_name = name or (repo_id.split("/")[-1] if repo_id else model_path.stem)
+    bundle_name = name or (repo_id.split("/")[-1] if repo_id else
+                           model_path.stem if model_path else weights.split("/")[-1])
 
     if out:
         staged = Path(out).expanduser()
@@ -960,6 +1011,10 @@ def package_thin(
     manifest = packaging.stage_thin_package(
         staged, name=bundle_name, arch=resolved_arch, model_py=model_path,
         kind=kind, vllm_metadata=vmeta, app=asgi_app, tt_kernel_version=__version__,
+        omni_version=omni_version, omni_pipeline_class=omni_pipeline_class,
+        omni_deploy_config=Path(omni_deploy_config).expanduser() if omni_deploy_config else None,
+        omni_common_requirements=(Path(omni_common_requirements).expanduser()
+                                  if omni_common_requirements else None),
         requirements=Path(requirements).expanduser() if requirements else None,
         constraints=constraints_path,
         plugin_wheel=Path(plugin_wheel).expanduser() if plugin_wheel else None,
@@ -981,7 +1036,8 @@ def package_thin(
         ),
     )
     console.milestone(f"staged v6 thin bundle {manifest.name} at {staged}", wrap=False)
-    console.note(f"runner: {model_path.name}   deps: {manifest.deps.requirements}"
+    console.note(f"runner: {model_path.name if model_path else '(none)'}   "
+                 f"deps: {manifest.deps.requirements}"
                  + (f" + {len(manifest.deps.wheels)} bundled wheel(s)" if manifest.deps.wheels else ""),
                  marker="•")
     if manifest.deps.custom_ops:
@@ -989,7 +1045,7 @@ def package_thin(
                      "auto-recorded from model.py imports", marker="•")
     unrecorded_ops = [Path(w).name for w in (ops_wheel or [])
                       if f"{packaging.WHEELS_DIR}/{Path(w).name}" not in manifest.deps.custom_ops]
-    if unrecorded_ops:
+    if unrecorded_ops and model_path is not None:
         console.note(f"--ops-wheel not recorded as a custom op ({model_path.name} imports none of "
                      f"its op packages; shipped and installed regardless): "
                      f"{', '.join(unrecorded_ops)}", marker="!", style="warning")
@@ -1009,10 +1065,16 @@ def package_thin(
         console.note("no --plugin-wheel given: the vllm serve path needs vllm-tt-plugin in the "
                      "bundle (the vLLM integration; we no longer ship a custom vLLM fork).",
                      marker="!", style="warning")
+    if manifest.deps.omni is not None:
+        o = manifest.deps.omni
+        console.note(f"serves: vllm serve --omni (vLLM-Omni {o.version})"
+                     + (f"  pipeline {o.pipeline_class}" if o.pipeline_class else "")
+                     + (f"  deploy config {o.deploy_config}" if o.deploy_config else ""),
+                     marker="•")
     if manifest.entrypoint is not None:
         console.note(f"arch registration: {manifest.entrypoint.arch_name}  ->  "
                      f"{manifest.entrypoint.cls}", marker="•")
-    else:
+    elif manifest.deps.omni is None:
         console.note(f"serves: {manifest.deps.app}  (uvicorn, kind={manifest.deps.kind})")
     if manifest.weights:
         console.note(f"weights (pointer): {manifest.weights.repo_id}", marker="•")
