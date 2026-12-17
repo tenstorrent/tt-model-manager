@@ -1918,7 +1918,7 @@ def check_cmd(
         tools = declared.tools and task == probe.TEXT_GENERATION
     caps = probe.Capabilities(task, tools, source=task_source)
     notes = [] if source == "--model" else [f"model id from {source}: {resolved}"]
-    if caps.task is None or caps.task in probe.HEALTH_ONLY_TASKS:
+    if caps.task not in probe.TASKS:  # none, health-only, or a task check does not know
         _check_health(base, served, resolved, caps, package, notes, print_only=print_only)
         return
 
@@ -1969,7 +1969,8 @@ def _check_health(base: str, served: List[str], model_id: str, caps: probe.Capab
                "speaks a standard API (e.g. --task text-to-image)")
     card = f"\n  Its own routes are in its model card: https://huggingface.co/{package.repo_id}" \
         if package else ""
-    message = f"{why}, so this is only a health check (GET /v1/models).{card}"
+    hint = f" {probe.HEALTH_ONLY_HINTS[caps.task]}." if caps.task in probe.HEALTH_ONLY_HINTS else ""
+    message = f"{why}, so this is only a health check (GET /v1/models).{hint}{card}"
     if print_only:
         for note in notes:
             typer.secho(f"○ {note}", fg=typer.colors.CYAN, err=True)

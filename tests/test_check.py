@@ -362,6 +362,38 @@ def test_the_cards_pipeline_tag_picks_the_task(monkeypatch):
     assert f"from {DIT_REPO}'s manifest" in res.stderr
 
 
+def test_a_robotics_bundle_gets_a_health_check_and_the_tool_that_drives_it(monkeypatch, send):
+    """X-VLA's card says pipeline_tag "robotics": check crashed with KeyError: 'robotics'. A
+    policy takes an observation, not a prompt, so check confirms the server and names the tool
+    that sends one."""
+    monkeypatch.setattr(runtime, "list_models", lambda *a, **k: ["xvla-base-p150"])
+    _pulled(monkeypatch, "tt-dit-server", repo_id="org/xvla-base-p150",
+            card={"pipeline_tag": "robotics"})
+    seen = send("unused")
+    res = runner.invoke(cli.app, ["check"])
+    assert res.exit_code == 0, res.output
+    assert "xvla-base-p150 is up" in res.stdout
+    err = " ".join(res.stderr.split())
+    assert "cannot exercise robotics models" in err and "tt robotics check" in err
+    assert "argv" not in seen
+
+
+def test_a_task_check_does_not_know_only_gets_a_health_check(monkeypatch, send):
+    monkeypatch.setattr(runtime, "list_models", lambda *a, **k: ["org/Weights"])
+    _pulled(monkeypatch, "tt-dit-server", card={"pipeline_tag": "depth-estimation"})
+    seen = send("unused")
+    res = runner.invoke(cli.app, ["check"])
+    assert res.exit_code == 0, res.output
+    assert "cannot exercise depth-estimation models" in res.stderr
+    assert "argv" not in seen
+
+
+def test_task_robotics_is_accepted_and_printed_as_a_health_check(live_server):
+    res = runner.invoke(cli.app, ["check", "--task", "robotics", "--print"])
+    assert res.exit_code == 0, res.output
+    assert res.stdout.startswith(f"curl -sS {runtime.DEFAULT_BASE_URL}/v1/models")
+
+
 def test_task_flag_overrides_the_manifest(monkeypatch):
     monkeypatch.setattr(runtime, "list_models", lambda *a, **k: ["org/Weights"])
     _pulled(monkeypatch, "tt-dit-server")
