@@ -75,7 +75,7 @@ def test_run_sh_serves_vllm_omni_with_the_pipeline_class(tmp_path):
     staged, _ = _stage_diffusion(tmp_path)
     run = (staged / "run.sh").read_text()
     assert ('CMD=("$PYBIN" -m vllm.entrypoints.cli.main serve "$HF_MODEL" '
-            "--omni --custom-pipeline-args "
+            "--omni --served-model-name OpenMOSS-Team/MOSS-Image-Base --custom-pipeline-args "
             "'{\"pipeline_class\": \"ttnn_moss.omni_pipeline.TTMOSSImagePipeline\"}' \"$@\")"
             ) in run
     assert "vllm.entrypoints.openai.api_server" not in run
@@ -94,7 +94,8 @@ def test_run_sh_parses_as_bash_and_keeps_the_json_one_word(tmp_path):
     words = subprocess.run(["bash", "-c", probe], capture_output=True, text=True,
                            check=True).stdout.splitlines()
     assert words == ["py", "-m", "vllm.entrypoints.cli.main", "serve",
-                     "OpenMOSS-Team/MOSS-Image-Base", "--omni", "--custom-pipeline-args",
+                     "OpenMOSS-Team/MOSS-Image-Base", "--omni",
+                     "--served-model-name", "OpenMOSS-Team/MOSS-Image-Base", "--custom-pipeline-args",
                      json.dumps({"pipeline_class": PIPELINE})]
 
 
@@ -103,6 +104,18 @@ def test_run_sh_defaults_the_model_to_the_weights_repo(tmp_path):
     run = (staged / "run.sh").read_text()
     assert 'export HF_MODEL="${HF_MODEL:-OpenMOSS-Team/MOSS-Image-Base}"' in run
     assert run.index("export HF_MODEL=") < run.index("CMD=(")
+
+
+def test_a_local_checkpoint_still_serves_under_the_weights_repo_name(tmp_path):
+    """An operator's local HF_MODEL changes where weights load from, not the model's id."""
+    staged, _ = _stage_diffusion(tmp_path)
+    run = (staged / "run.sh").read_text()
+    cmd = next(line for line in run.splitlines() if line.startswith("CMD=("))
+    probe = f'PYBIN=py; HERE=/b; HF_MODEL=/data/moss; set --; {cmd}; printf "%s\\n" "${{CMD[@]}}"'
+    words = subprocess.run(["bash", "-c", probe], capture_output=True, text=True,
+                           check=True).stdout.splitlines()
+    assert words[4] == "/data/moss"
+    assert words[words.index("--served-model-name") + 1] == "OpenMOSS-Team/MOSS-Image-Base"
 
 
 def test_deploy_config_is_staged_and_expanded_from_the_bundle(tmp_path):
@@ -120,7 +133,8 @@ def test_deploy_config_is_staged_and_expanded_from_the_bundle(tmp_path):
     words = subprocess.run(["bash", "-c", probe], capture_output=True, text=True,
                            check=True).stdout.splitlines()
     assert words == ["py", "-m", "vllm.entrypoints.cli.main", "serve", "Qwen/Qwen3-8B",
-                     "--omni", "--deploy-config", "/my bundle/omni/tt_llm.yaml", "--port", "9"]
+                     "--omni", "--served-model-name", "Qwen/Qwen3-8B",
+                     "--deploy-config", "/my bundle/omni/tt_llm.yaml", "--port", "9"]
 
 
 def test_llm_stage_registers_its_extra_models_dir_entrypoint(tmp_path):

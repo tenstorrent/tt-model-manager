@@ -165,7 +165,8 @@ CONTAINER schema already scopes its own `kind` inside its own schema-specific bl
     model registered through `EXTRA_MODELS_DIR`.
 
   `HF_MODEL` defaults to the weights repo; set it to a local checkpoint directory to serve that
-  instead. vLLM-Omni's documented install leaves a few pins it does not use unmet on a numpy<2
+  instead. The model is served under the weights repo name (`--served-model-name`) either way, so
+  clients send the same `"model"`. vLLM-Omni's documented install leaves a few pins it does not use unmet on a numpy<2
   environment (for example an optional guardrail's GUI OpenCV), so for this kind the final
   `uv pip check` reports conflicts without failing the install. Pin the model's `transformers`,
   `diffusers` and `accelerate` to versions the `vllm-omni` release accepts: the install holds

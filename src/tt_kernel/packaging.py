@@ -863,7 +863,8 @@ def _omni_cmd_line(manifest: Manifest, weights: str, weights_rev: Optional[str])
     """run.sh's ``CMD=(...)`` for kind="vllm-omni": ``vllm serve <weights> --omni`` + the stages.
 
     The model argument is ``"$HF_MODEL"`` (the weights repo unless the operator overrides it with
-    a local checkpoint). Stage settings (batch size, model length, devices, ``additional_config``)
+    a local checkpoint); ``--served-model-name`` keeps the weights repo as the id clients send
+    either way. Stage settings (batch size, model length, devices, ``additional_config``)
     live in the deploy
     config, per stage, so the plain-vLLM knobs the "vllm" kind composes (``--max_num_seqs``,
     ``--block_size``, ``--additional-config``) are not added here. Revision pins, parsers, and the
@@ -879,8 +880,10 @@ def _omni_cmd_line(manifest: Manifest, weights: str, weights_rev: Optional[str])
         raise ValueError('render_run_sh: kind="vllm-omni" requires weights (the model to serve).')
     # Each entry is ONE already-shell-quoted bash word. The model is "$HF_MODEL", which run.sh
     # defaults to the weights repo: an operator can point it at a local checkpoint instead.
+    # The served id stays the weights repo, so a local checkpoint does not rename the model clients
+    # address (vLLM would otherwise report the operator's path in /v1/models).
     words = [*(shlex.quote(a) for a in ("-m", "vllm.entrypoints.cli.main", "serve")),
-             '"$HF_MODEL"', "--omni"]
+             '"$HF_MODEL"', "--omni", "--served-model-name", shlex.quote(weights)]
     if omni.deploy_config:
         # Bundle-relative, so it must expand $HERE: the variable part stays outside the quotes.
         words += ["--deploy-config", f'"$HERE"/{shlex.quote(omni.deploy_config.strip("/"))}']
