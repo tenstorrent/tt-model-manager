@@ -525,7 +525,8 @@ are `HF_HOME`/`HF_TOKEN`, both overridable, so `--print` and tests are determini
   `HF_TOKEN` is passed by name only so its value never enters an argv `--print`/`ps`
   would leak.
 
-Both host caches live under one per-model parent, `~/.cache/tt-model/<name>/` — `cache/` for
+Both host caches live under one per-model parent, `~/.cache/tt-model/<name>/` (under
+`$XDG_CACHE_HOME` when it is set, see below) — `cache/` for
 JIT kernels, `weights/` for weights already converted to device layout. The second is what
 keeps a diffusion model from reconverting on every start: FLUX.2 measured 291 s to ready
 while writing it against 80 s reading it. It is a tradeoff, not a free win — it costs disk
@@ -535,24 +536,27 @@ rather than failing. `tt-model rm` removes the whole parent; `--keep-cache` keep
 
 ### Where the files live
 
-- **tt-model's own state** always lives under `~/.cache/tt-model`: pulled manifests
-  (`pulled/`), the per-model caches above, and build logs. It does not follow
-  `XDG_CACHE_HOME`, except the index of installed packages (`installed.json`), which does.
+- **tt-model's own state** lives under `$XDG_CACHE_HOME/tt-model`, or `~/.cache/tt-model`
+  when the variable is unset: the index of installed packages (`installed.json`), pulled
+  manifests (`pulled/`), the per-model caches above, build logs, and v5/v6 installs
+  (`models/`, unless `--models-dir` or `TT_MODEL_MODELS_DIR` says otherwise).
 - **Weights and package files** live in the Hugging Face cache: `HF_HOME` (or
   `HF_HUB_CACHE`), which defaults to `$XDG_CACHE_HOME/huggingface` and otherwise
   `~/.cache/huggingface`.
 
-So setting `XDG_CACHE_HOME` moves the weights but not tt-model's state: a "fresh" cache made
-that way still serves the manifest and compiled caches tt-model already has. For a first-start
-check from a truly clean state, give tt-model a fresh `HOME`, and point `HF_HOME` at the
-existing HF cache to keep the weights (set `HF_HOME` first, before `HOME` changes):
+So pointing `XDG_CACHE_HOME` at an empty directory starts tt-model from a clean state, and
+downloads the weights again too. To keep the weights, point `HF_HOME` at the existing HF cache:
 
 ```
-HF_HOME=$HOME/.cache/huggingface HOME=$(mktemp -d) tt-model serve org/model
+HF_HOME=$HOME/.cache/huggingface XDG_CACHE_HOME=$(mktemp -d) tt-model serve org/model
 ```
 
-Leave out `HF_HOME` to download the weights again as well. Remove the image (`docker rmi`)
-too if the check should load it from the Hub.
+Remove the image (`docker rmi`) too if the check should load it from the Hub.
+
+Older tt-model releases kept everything but the index under `~/.cache/tt-model` even with
+`XDG_CACHE_HOME` set. A package pulled that way still serves and stops: the index records
+where its manifest is. Its per-model caches there are no longer read, so its next boot
+rebuilds them under `$XDG_CACHE_HOME`; delete the old ones once nothing else uses them.
 
 ### Which chips a serve gets
 

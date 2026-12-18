@@ -939,12 +939,15 @@ def refresh_if_newer(repo_id: str, *, print_only: bool = False) -> Optional[Mani
 
 def load_pulled(repo_id: str) -> Optional[Manifest]:
     """The manifest of an already-pulled container package, or None."""
-    path = pull_dir(repo_id) / MANIFEST_NAME
-    if not path.is_file():
-        return None
     entry = localdb.get(repo_id)
     if entry is not None and not entry.get("container"):
         return None  # a later v5/v6 pull re-recorded this repo; that install wins
+    path = pull_dir(repo_id) / MANIFEST_NAME
+    if not path.is_file() and entry and entry.get("manifest"):
+        # pulled while only the index followed XDG_CACHE_HOME: its manifest is under ~/.cache
+        path = Path(entry["manifest"])
+    if not path.is_file():
+        return None
     try:
         m = Manifest.from_json(path.read_text())
     except ValueError:
@@ -1666,7 +1669,7 @@ def remove_container(repo_id: str, manifest: Manifest, *, keep_cache: bool = Fal
     if keep_cache:
         # Naming only the kernel cache here understated this by two orders of magnitude:
         # the weight tree is kept too, and it is the big one.
-        console.note(f"caches kept at {root} ({_tree_size(root)})", marker="○")
+        console.note(f"caches kept at {root} ({_tree_size(root)})", marker="○", wrap=False)
     elif root.exists():
         freed = _tree_size(root)
         had_weights = weights.exists()  # must be read BEFORE the tree goes
