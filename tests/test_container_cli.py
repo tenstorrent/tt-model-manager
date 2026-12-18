@@ -213,7 +213,7 @@ def test_ordinary_flags_print_exactly_as_before(tmp_path, monkeypatch, capsys):
     docs quote this line verbatim."""
     out = _printed(tmp_path, monkeypatch, capsys, serve=dict(JSON_SERVE))
     for fragment in ("docker run", "--device /dev/tenstorrent/0:/dev/tenstorrent/0",
-                     "--publish 20000:20000",
+                     "--publish 127.0.0.1:20000:20000",
                      "--env HF_HOME=/hf", "--block-size 64",
                      "--mount type=bind,src=/dev/hugepages-1G,dst=/dev/hugepages-1G"):
         assert fragment in out
@@ -1333,7 +1333,7 @@ def test_port_moves_the_publish_mapping_and_the_server_together(tmp_path, monkey
     ran, _ = _argv_of(monkeypatch)
     container_cli.serve_container(_manifest(tmp_path), port=8001)
     argv = ran[0]
-    assert argv[argv.index("--publish") + 1] == "8001:8001"
+    assert argv[argv.index("--publish") + 1] == "127.0.0.1:8001:8001"
     assert argv[argv.index("--port") + 1] == "8001"
     assert "8000" not in argv
 
@@ -1348,7 +1348,7 @@ def test_without_the_flag_the_default_is_20000_not_the_manifest_port(tmp_path, m
     monkeypatch.setattr(container, "port_is_free", lambda p: True)
     container_cli.serve_container(_manifest(tmp_path))
     argv = ran[0]
-    assert argv[argv.index("--publish") + 1] == "20000:20000"
+    assert argv[argv.index("--publish") + 1] == "127.0.0.1:20000:20000"
     assert argv[argv.index("--port") + 1] == "20000"
     assert "8000" not in argv
 
@@ -1360,7 +1360,7 @@ def test_the_two_ports_can_never_diverge(tmp_path, monkeypatch):
         container_cli.serve_container(_manifest(tmp_path), port=p)
         argv = ran[0]
         published = argv[argv.index("--publish") + 1]
-        assert published == f"{p}:{p}"
+        assert published == f"127.0.0.1:{p}:{p}"
         assert argv[argv.index("--port") + 1] == str(p)
 
 
@@ -1391,7 +1391,7 @@ def test_a_busy_default_port_walks_upward_in_both_places(tmp_path, monkeypatch, 
     monkeypatch.setattr(container, "port_is_free", lambda p: p != 20000)
     container_cli.serve_container(_manifest(tmp_path))
     argv = ran[0]
-    assert argv[argv.index("--publish") + 1] == "20001:20001"
+    assert argv[argv.index("--publish") + 1] == "127.0.0.1:20001:20001"
     assert argv[argv.index("--port") + 1] == "20001"
     out = capsys.readouterr().out
     assert "20000 is in use" in out
@@ -1405,7 +1405,7 @@ def test_an_explicit_port_is_never_walked(tmp_path, monkeypatch):
     monkeypatch.setattr(container, "port_is_free", lambda p: False)
     container_cli.serve_container(_manifest(tmp_path), port=8000)
     argv = ran[0]
-    assert argv[argv.index("--publish") + 1] == "8000:8000"
+    assert argv[argv.index("--publish") + 1] == "127.0.0.1:8000:8000"
     assert argv[argv.index("--port") + 1] == "8000"
 
 
@@ -1425,7 +1425,7 @@ def test_print_shows_the_port_a_real_run_starts_from(tmp_path, monkeypatch, caps
                         lambda p: pytest.fail("--print must not probe ports"))
     out = _printed(tmp_path, monkeypatch, capsys)
     argv = shlex.split(out)
-    assert argv[argv.index("--publish") + 1] == "20000:20000"
+    assert argv[argv.index("--publish") + 1] == "127.0.0.1:20000:20000"
     assert argv[argv.index("--port") + 1] == "20000"
     assert "8000" not in argv
 

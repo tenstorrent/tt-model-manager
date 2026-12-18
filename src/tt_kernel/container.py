@@ -31,6 +31,8 @@ The docker flags are not folklore; each one is load-bearing:
   denied`` from the JIT, minutes into a boot. The value is NOT simply the host uid:
   ``--user`` names an identity in the CONTAINER's user namespace, so under rootless
   Docker it has to be ``0:0``. See ``container_user``.
+- ``--publish`` on loopback and the bridge gateway, not every interface: the servers have
+  no auth. ``serve --bind 0.0.0.0`` opens them to the network. See ``publish_addresses``.
 """
 
 from __future__ import annotations
@@ -114,6 +116,54 @@ def port_span(m: Manifest, profile: ServeProfile) -> int:
 
 def _b(value: bool) -> str:
     return "true" if value else "false"
+
+
+#: Where a serve publishes its ports by default: this host only. The servers have no auth.
+LOOPBACK = "127.0.0.1"
+#: ``--bind`` values that publish on every interface.
+ALL_INTERFACES = ("0.0.0.0", "::")
+
+
+def is_local_address(ip: str) -> bool:
+    """Is ``ip`` an address of this host (one a socket here can bind)?"""
+    import socket
+
+    with socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET) as s:
+        try:
+            s.bind((ip, 0))
+        except OSError:
+            return False
+    return True
+
+
+def bridge_gateway() -> Optional[str]:
+    """The default bridge's gateway on this host: what ``host.docker.internal`` names from
+    inside a container. None when docker is missing or unreachable (``serve --print`` runs
+    anywhere), or when it is not a local address (rootless)."""
+    if shutil.which("docker") is None:
+        return None
+    try:
+        out = run_or_empty(["docker", "network", "inspect", "bridge", "--format",
+                            "{{range .IPAM.Config}}{{.Gateway}} {{end}}"])
+    except OSError:
+        return None
+    return next((ip for ip in out.split() if ":" not in ip and is_local_address(ip)), None)
+
+
+def publish_addresses(bind: str = LOOPBACK, *, gateway: Optional[str] = None) -> List[str]:
+    """Host addresses a serve publishes on: ``[""]`` (every interface) for an all-interfaces
+    ``bind``; otherwise loopback, the bridge ``gateway`` (so other containers on this host
+    still reach it as ``host.docker.internal``) and ``bind``."""
+    if bind in ALL_INTERFACES:
+        return [""]
+    return list(dict.fromkeys(a for a in (LOOPBACK, gateway, bind) if a))
+
+
+def _publish_spec(address: str, port: int) -> str:
+    if not address:
+        return f"{port}:{port}"
+    return f"[{address}]:{port}:{port}" if ":" in address else f"{address}:{port}:{port}"
+
 
 # SIGTERM lets the server close the mesh on its way out; SIGKILL does not, and leaves the
 # devices needing a reset before anything can open them again. Boot alone is ~10 minutes,
@@ -860,6 +910,7 @@ def compose_run(
     include_hf_token: Optional[bool] = None,
     rootless: bool = False,
     instance: Optional[str] = None,
+    publish_on: Sequence[str] = (LOOPBACK,),
 ) -> List[str]:
     """The full ``docker run`` argv for one serve profile.
 
@@ -873,6 +924,9 @@ def compose_run(
     The caller supplies it from ``pick_free_devices`` or an explicit ``--device-id`` in the
     normal case; ``None`` is the whole-directory fallback for a caller that has no chip
     count to work with at all (e.g. a non-container launcher).
+
+    ``publish_on`` is the host addresses each port is published on (see
+    ``publish_addresses``; ``""`` is every interface). The default is loopback only.
     """
     _require_container(m)
     port = profile.port or DEFAULT_PORT
@@ -935,7 +989,8 @@ def compose_run(
         "--env", "TT_CACHE_PATH=/tensor-cache",
     ]
     for p in published_ports(m, profile):
-        cmd += ["--publish", f"{p}:{p}"]
+        for address in publish_on:
+            cmd += ["--publish", _publish_spec(address, p)]
     # HF_HOME=/hf makes the container resolve its hub cache to /hf/hub, which is already
     # inside the mount above -- so in the default and HF_HOME-only setups there is nothing
     # more to do. Only when HF_HUB_CACHE points OUTSIDE HF_HOME does the container need a

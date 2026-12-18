@@ -18,6 +18,7 @@ tt-model serve you/mymodel --local-only            # require an installed bundle
 tt-model serve you/mymodel --port 8001             # serve's own option; see the pass-through rule below
 tt-model serve you/mymodel --extra vllm-arg        # anything serve does not own is passed through to vLLM
 tt-model serve you/mymodel --name b --detach       # container packages: a second, named instance (own chips + port)
+tt-model serve you/mymodel --bind 0.0.0.0          # container packages: open it to other machines (no auth; default 127.0.0.1)
 
 tt-model check "hello"                              # send the running model a request that suits it
 tt-model check "write a haiku" --temperature 0.7 --max-tokens 200
@@ -41,11 +42,22 @@ and go straight to launch. For a v5.1 container package, `serve` runs the image 
 [container_packages.md](container_packages.md#consuming-and-serving)).
 
 **Pass-through rule.** `--port`, `--print`, `--local-only`, `--force`, `--arch`, `--profile`,
-`--detach`, `--no-weights`, `--refresh`, `--no-update-check`, `--device-id`, and `--name` are `serve`'s
+`--detach`, `--no-weights`, `--refresh`, `--no-update-check`, `--device-id`, `--name`, and `--bind` are `serve`'s
 own options and can appear before or after the bundle id. Anything else after the id passes through to vLLM unchanged. This rule is the
-same for every package format. `--profile`, `--device-id` and `--name` act only on a v5.1 container
+same for every package format. `--profile`, `--device-id`, `--name` and `--bind` act only on a v5.1 container
 package; a v5/v6 bundle has one launch config, so `serve` ignores them there and prints a note
 saying so.
+
+**Who can reach a served model.** The servers have no authentication, so a container package
+is published on this machine only: `127.0.0.1`, plus docker's bridge gateway so other
+containers on the box (a chat UI, TT Studio) still reach it as `host.docker.internal`. Other
+machines cannot connect; from a laptop, tunnel with `ssh -L 20000:127.0.0.1:20000 <box>`.
+`--bind 0.0.0.0` publishes on every interface instead, and `--bind <address>` adds one of this
+machine's addresses; the ready card says so. `TT_MODEL_BIND` sets the same for every serve,
+including one started by `tt serve` or `tt robotics serve`. Not covered: a v5/v6 bundle runs
+its server on the host, which listens on every interface unless you pass `--host 127.0.0.1`
+through to it, and a catalog model that `tt serve` starts with tt-inference-server is
+published by tt-inference-server, not tt-model.
 
 To serve several packages at once, see [multi_model.md](multi_model.md).
 

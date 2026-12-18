@@ -108,3 +108,10 @@ def _no_real_hub_api(monkeypatch):
         raise AssertionError("Offline test attempted live Hugging Face Hub I/O via hub._api()")
 
     monkeypatch.setattr(hub, "_api", _blocked)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_bridge_lookup(monkeypatch):
+    """Keep ``serve`` from asking this host's docker for its bridge gateway: no gateway, so
+    a serve publishes on loopback alone. A test of the gateway itself re-patches it."""
+    monkeypatch.setattr(container, "bridge_gateway", lambda: None)
