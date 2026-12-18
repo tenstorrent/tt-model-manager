@@ -1139,9 +1139,34 @@ def is_running(name: str) -> bool:
     return r.returncode == 0 and r.stdout.strip() == "true"
 
 
+#: Open MPI (tt-metal's distributed runtime) keeps a 16 MB segment per process in /dev/shm, the
+#: host's under ``--ipc host``, named ``sm_segment.<hostname>.<uid>.<job>.<rank>``. Only
+#: MPI_Finalize unlinks it, so a server killed or exiting mid-boot leaves it in RAM for good.
+SHM_DIR = Path("/dev/shm")
+#: docker's default hostname: the container's short id, which no other container shares
+_CONTAINER_HOSTNAME = re.compile(r"[0-9a-f]{12}")
+
+
 def remove(name: str, *, force: bool = False) -> bool:
+    """``docker rm``, then unlink the MPI segments the container left in the host /dev/shm."""
+    host = _run(["docker", "inspect", "--format", "{{.Config.Hostname}}", name],
+                capture_output=True, text=True).stdout.strip()
     argv = ["docker", "rm"] + (["--force"] if force else []) + [name]
-    return _run(argv, capture_output=True, text=True).returncode == 0
+    if _run(argv, capture_output=True, text=True).returncode != 0:
+        return False
+    remove_mpi_segments(host)
+    return True
+
+
+def remove_mpi_segments(hostname: str) -> None:
+    """Unlink the MPI segments of a removed container; its hostname names them."""
+    if not _CONTAINER_HOSTNAME.fullmatch(hostname):
+        return
+    for seg in SHM_DIR.glob(f"sm_segment.{hostname}.*"):
+        try:
+            seg.unlink()
+        except OSError:  # another user's container: /dev/shm is sticky
+            pass
 
 
 def loaded_digest(ref: str) -> Optional[str]:
@@ -1252,7 +1277,7 @@ def stop(name: str, image: Optional[str] = None, *, grace_s: int = STOP_TIMEOUT_
             capture_output=True, text=True,
         ).stdout.strip()
         clean = code not in (SIGKILL_EXIT_CODE, "")
-    _run(["docker", "rm", name], capture_output=True, text=True)
+    remove(name)
 
     if clean:
         return StopOutcome(True, "not_needed")

@@ -1528,8 +1528,9 @@ def _stop_one(name: str, image: Optional[str], *, ready: bool) -> container.Stop
     grace = container.STOP_TIMEOUT_S if ready else container.STOP_TIMEOUT_UNREADY_S
     wait = _fmt_deadline(grace)
     if not ready:
-        console.note(f"{name} never became ready, so it gets {wait} to exit before it is "
-                     "killed; its chips are then reset, which takes about a minute")
+        console.note(f"{name} never became ready, so it gets {wait} to exit. If it is "
+                     "still running then, it is killed and its chips are reset, which takes "
+                     "about a minute")
     with contextlib.ExitStack() as rows:
         st = rows.enter_context(console.step(f"stopping {name}",
                                              status=f"waiting up to {wait} for it to exit"))

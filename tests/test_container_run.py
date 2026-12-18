@@ -12,6 +12,7 @@ boot failure ten minutes later on hardware.
 import json
 import shlex
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -640,7 +641,7 @@ def test_reset_mesh_runs_tt_smi_from_the_image_not_the_host():
 
 
 def _fake_docker(monkeypatch, *, running_state, exit_code, devices_label="",
-                 inspect_rc=0, now_claimed=None, in_use=None):
+                 inspect_rc=0, now_claimed=None, in_use=None, hostname=""):
     """``now_claimed`` is what the pre-reset re-scan should report as taken by someone
     else -- i.e. a serve that grabbed the chip in the gap after the container was removed.
     ``in_use`` is what ``chips_in_use`` says about the host's other chips (default: all held,
@@ -670,6 +671,8 @@ def _fake_docker(monkeypatch, *, running_state, exit_code, devices_label="",
             return R(f"{running_state}\t{devices_label}")
         if "{{.State.ExitCode}}" in joined:
             return R(exit_code)
+        if "{{.Config.Hostname}}" in joined:
+            return R(f"{hostname}\n")
         return R()
 
     monkeypatch.setattr(container, "_run", fake)
@@ -928,6 +931,70 @@ def test_an_already_stopped_container_is_just_removed(monkeypatch):
     assert container.stop("c", image="img").clean is True
     assert any(c[:3] == ["docker", "rm", "c"] for c in calls)
     assert not any("--entrypoint" in c for c in calls)
+
+
+#: Real names from p06t08: three stops of X-VLA servers that had not finished booting.
+_OURS = ("sm_segment.0f277dcce1f2.1003.cea50000.0", "sm_segment.0f277dcce1f2.1003.11110000.0")
+_SIBLING = "sm_segment.db176bf11593.1003.20eb0000.0"
+
+
+def _shm(monkeypatch, tmp_path):
+    monkeypatch.setattr(container, "SHM_DIR", tmp_path)
+    for f in (*_OURS, _SIBLING, "TT_UMD_LOCK.CHIP_IN_USE_0_PCIe"):
+        (tmp_path / f).write_bytes(b"")
+    return tmp_path
+
+
+@pytest.mark.parametrize("exit_code", ["0", "137"])
+def test_a_stop_unlinks_the_mpi_segments_the_server_left_in_dev_shm(monkeypatch, tmp_path,
+                                                                    exit_code):
+    """A server that never became ready exits on SIGTERM (or is killed) without MPI_Finalize,
+    so its 16 MB Open MPI segments stayed in the host's RAM-backed /dev/shm after every stop.
+    Only this container's go: a sibling's segments and UMD's chip locks stay."""
+    shm = _shm(monkeypatch, tmp_path)
+    _fake_docker(monkeypatch, running_state="true", exit_code=exit_code, devices_label="0",
+                 hostname="0f277dcce1f2")
+    monkeypatch.setattr(container, "reset_mesh", lambda image, device_ids=None: True)
+    container.stop("c", image="img")
+    assert sorted(p.name for p in shm.iterdir()) == ["TT_UMD_LOCK.CHIP_IN_USE_0_PCIe", _SIBLING]
+
+
+def _fake_rm(monkeypatch, *, hostname, rm_rc=0):
+    calls = []
+
+    def fake(argv, **kw):
+        calls.append(argv)
+        rm = argv[:2] == ["docker", "rm"]
+        return SimpleNamespace(stdout="" if rm else f"{hostname}\n", returncode=rm_rc if rm else 0)
+
+    monkeypatch.setattr(container, "_run", fake)
+    return calls
+
+
+def test_removing_an_exited_container_unlinks_its_mpi_segments(monkeypatch, tmp_path):
+    """A boot that crashed leaves an exited container; the next serve or `rm` removes it."""
+    shm = _shm(monkeypatch, tmp_path)
+    calls = _fake_rm(monkeypatch, hostname="0f277dcce1f2")
+    assert container.remove("c", force=True) is True
+    assert ["docker", "rm", "--force", "c"] in calls
+    assert not any((shm / f).exists() for f in _OURS) and (shm / _SIBLING).exists()
+
+
+def test_a_container_that_was_not_removed_keeps_its_segments(monkeypatch, tmp_path):
+    shm = _shm(monkeypatch, tmp_path)
+    _fake_rm(monkeypatch, hostname="0f277dcce1f2", rm_rc=1)
+    assert container.remove("c") is False
+    assert all((shm / f).exists() for f in _OURS)
+
+
+@pytest.mark.parametrize("hostname", ["", "qb2-120-p06t08", "0f277dcce1f2*", "../0f277dcce1f2"])
+def test_only_a_hostname_docker_picked_names_segments_to_unlink(monkeypatch, tmp_path, hostname):
+    """Not docker's default (the short id): it could be the host's own name, whose segments
+    belong to live MPI processes, or a glob."""
+    shm = _shm(monkeypatch, tmp_path)
+    (shm / "sm_segment.qb2-120-p06t08.1003.1.0").write_bytes(b"")
+    container.remove_mpi_segments(hostname)
+    assert len(list(shm.iterdir())) == 5
 
 
 # ------------------------------------------------------------------ host preflight

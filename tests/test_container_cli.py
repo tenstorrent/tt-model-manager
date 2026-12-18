@@ -827,8 +827,21 @@ def test_a_server_that_never_became_ready_gets_a_short_grace_and_is_told_so(
     container_cli.stop_container(_manifest(tmp_path))
     out = " ".join(capfd.readouterr().out.split())
     assert seen["grace_s"] == container.STOP_TIMEOUT_UNREADY_S
-    assert "never became ready, so it gets 15 s to exit before it is killed" in out
+    assert ("never became ready, so it gets 15 s to exit. If it is still running then, it is "
+            "killed and its chips are reset") in out
     assert "did not exit within 15 s: killed" in out
+
+
+def test_a_server_that_never_became_ready_and_exits_in_time_is_not_promised_a_reset(
+        tmp_path, monkeypatch, capfd):
+    """p06t08: such a server exited on SIGTERM within the 15 s and no reset ran, yet the note
+    had said its chips are then reset."""
+    _stub_stop(monkeypatch, "not_needed")
+    monkeypatch.setattr(container, "reached_ready", lambda name, probe: False)
+    container_cli.stop_container(_manifest(tmp_path))
+    out = " ".join(capfd.readouterr().out.split())
+    assert "clean shutdown" in out and "resetting" not in out
+    assert "its chips are then reset" not in out
 
 
 def test_the_ready_probe_decides_the_grace(tmp_path, monkeypatch):

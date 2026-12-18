@@ -420,6 +420,10 @@ run on a build host; a later `serve` starts the container. Around them:
   any check cannot clear is left alone and named with the reason, because under rootless
   Docker another user's chip can look free; before a mesh that spans it, reset every chip once
   nothing else uses them, with the command `stop` prints.
+  Removing a container (`stop`, `rm`, or a `serve` that replaces an exited one) also deletes
+  the Open MPI segments it left in the host's `/dev/shm` (`sm_segment.<container id>.*`,
+  16 MB of RAM each). Only `MPI_Finalize` deletes them itself, so a server that is killed or
+  exits mid-boot leaves its segment there until its container is removed.
 - `tt-model rm you/my-model` — removes a *pulled* container package, including its HF
   snapshot. `--keep-cache` keeps the JIT/weight caches for a fast re-pull;
   `--include-weights` also deletes the weights from the HF cache (off by default — they
