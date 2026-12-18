@@ -165,6 +165,7 @@ def _main(
 ) -> None:
     """Publish, pull, and serve precompiled tt-metal model bundles."""
     console.set_verbose(verbose)
+    hub.route_hub_logging()
     if no_color:
         console.set_no_color(True)
         # Click styles independently of our console module, and every not-yet-converted

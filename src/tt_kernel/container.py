@@ -755,7 +755,8 @@ def labelled_containers(*, model: Optional[str] = None, instance: Optional[str] 
 
 
 def hf_home() -> Path:
-    return Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
+    """``HF_HOME``, defaulted the way huggingface_hub does."""
+    return Path(os.environ.get("HF_HOME") or compat.cache_base() / "huggingface")
 
 
 def _is_within(child: Path, parent: Path) -> bool:

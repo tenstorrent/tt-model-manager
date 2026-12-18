@@ -47,6 +47,11 @@ def data_dir(base: Path) -> Path:
     return current
 
 
+def cache_base() -> Path:
+    """``$XDG_CACHE_HOME``, else ``~/.cache``: where tt-model and the HF cache live."""
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+
+
 def cache_dir() -> Path:
     """The per-user cache root, honoring the ``tt-kernel`` -> ``tt-model`` rename shim.
 
@@ -57,14 +62,9 @@ def cache_dir() -> Path:
     already-installed bundles vanish from ``list``/``rm``. Routing through here keeps all
     state agreeing on one dir. See issue #62.
 
-    KNOWN GAP: this resolves ``~/.cache`` directly, while ``localdb._index_path`` honors
-    ``$XDG_CACHE_HOME``. With that variable set the two land on different roots, so the
-    agreement above holds only when it is unset. That is a consistency wart, not the #62
-    data loss -- neither root's creation flips the other's ``data_dir`` -- and it predates
-    this shim. Unifying the base belongs here, but moving ``localdb`` onto it RELOCATES an
-    existing index for anyone with the variable set, so it needs the same migration thought
-    as issue #62 option 2 rather than a silent change."""
-    return data_dir(Path.home() / ".cache")
+    Under ``$XDG_CACHE_HOME`` when it is set, like the index of installed packages, which
+    records where each pulled manifest is (see ``container_cli.load_pulled``)."""
+    return data_dir(cache_base())
 
 
 def invoked_as_legacy() -> bool:
