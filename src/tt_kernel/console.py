@@ -550,7 +550,7 @@ def _render_lines(renderable, width, soft_wrap=False):
     return buf.getvalue().rstrip("\n").split("\n")
 
 
-def _body_print(renderable, soft_wrap=False):
+def _body_print(renderable, soft_wrap=False, err=False):
     """Print into the phase body without landing on the live activity row, and without
     trailing whitespace.
 
@@ -565,26 +565,28 @@ def _body_print(renderable, soft_wrap=False):
        a fixed width, then rstrip each line: the indent survives, the padding does not.
     """
     lines = _render_lines(renderable, rule_width(), soft_wrap)
+    out = err_console if err else console
     with _lock:
         if (activity.running() or checklist_active()) and _isatty():
             _real_console.file.write("\r\033[2K")
             _real_console.file.flush()
-        # console.file, not _real_console: inside a captured step() this must stay captured.
-        console.file.write("\n".join(line.rstrip() for line in lines) + "\n")
-        console.file.flush()
+        # out.file, not _real_console: inside a captured step() this must stay captured.
+        out.file.write("\n".join(line.rstrip() for line in lines) + "\n")
+        out.file.flush()
         if _checklist is not None:
             # Rows printed under a live checklist are part of what its final erase must
             # cover; count them or the erase stops short and leaves them behind.
             _checklist._rows_written += len(lines)
 
 
-def note(text, marker="○", style="muted", wrap=True):
+def note(text, marker="○", style="muted", wrap=True, err=False):
     """A short note in the phase body's gutter — why something was skipped, what
     happens instead. Padded (not string-indented) so a wrapped line keeps the
     indent, and rendered as Text so tool-derived content can't trip markup.
-    ``wrap=False`` keeps a path or pasteable command on one line."""
+    ``wrap=False`` keeps a path or pasteable command on one line; ``err=True`` writes
+    to stderr, for a command whose stdout is JSON."""
     prefix = f"{marker} " if marker else "  "
-    _gutter(f"{prefix}{text}", style, wrap)
+    _gutter(f"{prefix}{text}", style, wrap, err)
 
 
 def milestone(text, style="success", marker="✓", wrap=True):
@@ -592,11 +594,11 @@ def milestone(text, style="success", marker="✓", wrap=True):
     _gutter(f"{marker} {text}", style, wrap)
 
 
-def _gutter(text, style, wrap):
+def _gutter(text, style, wrap, err=False):
     if wrap:
-        _body_print(Padding(Text(text, style=style), (0, 0, 0, 2)))
+        _body_print(Padding(Text(text, style=style), (0, 0, 0, 2)), err=err)
     else:
-        _body_print(Text(f"  {text}", style=style), soft_wrap=True)
+        _body_print(Text(f"  {text}", style=style), soft_wrap=True, err=err)
 
 
 # ── the pinned activity row ──────────────────────────────────────────────────

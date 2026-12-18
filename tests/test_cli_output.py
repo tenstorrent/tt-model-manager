@@ -386,6 +386,36 @@ class TestChecklist:
             assert len(row) <= 40, f"row wider than the terminal: {row!r}"
 
 
+# ── huggingface_hub's warnings ───────────────────────────────────────────────
+HUB_WARNING_PROG = """
+import logging, sys, time; sys.path.insert(0, 'src')
+from tt_kernel import hub
+hub.route_hub_logging()
+with hub.progress_bridge('Fetching manifest for org/x'):
+    time.sleep(0.3)
+    logging.getLogger('huggingface_hub.utils._http').warning(
+        'Warning: You are sending unauthenticated requests to the HF Hub. Please set a '
+        'HF_TOKEN to enable higher rate limits and faster downloads.')
+    time.sleep(0.3)
+print('✓ pulled org/x')
+"""
+
+
+def test_a_hub_warning_gets_its_own_rows_not_the_spinners():
+    """A cold serve printed the Hub's warning onto the 'Fetching manifest' spinner row, and the
+    terminal broke it mid-word. It is a note now: its own rows, wrapped between words."""
+    raw = _pty_prog(HUB_WARNING_PROG, [], columns=60)
+    screen = _final_screen(raw)
+    assert "You are sending" not in plain(raw)
+    rows = [r for r in screen.split("\n") if r.strip()]
+    note = [r for r in rows if "Fetching" not in r and "pulled" not in r]
+    assert " ".join(" ".join(note).split()) == (
+        "! downloading from Hugging Face without a token, so the Hub's lower rate limits "
+        "apply; tt-model login (or HF_TOKEN) raises them")
+    assert all(len(r) <= 60 for r in rows)
+    assert rows[-1] == "✓ pulled org/x" and not any("Fetching" in r for r in rows)
+
+
 # ── package / package-thin speak through console.py ──────────────────────────
 @pytest.mark.parametrize("fn", ["package", "package_thin", "_ensure_repo",
                                 "_ensure_portable_wheel", "_vendor_dependencies"])
