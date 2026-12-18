@@ -55,6 +55,15 @@ class Phase:
 #: are trusted; the percentage is re-derived so a rounding quirk cannot show 100% at 31/32.
 TQDM_RE = re.compile(r"(\d+)%\|[^|]*\|\s*(\d+)/(\d+)")
 
+#: How long a boot may print nothing after a device-open line before it counts as stuck there.
+#: A healthy open prints its next line within a second; a chip an earlier run left without a
+#: reset can spin here (one CPU thread busy, no output) and never come back.
+DEVICE_STALL_S = 120
+
+#: a line printed while the device opens: tt-metal's driver (UMD) logger, or an open landmark
+DEVICE_OPEN_RE = _rx(r"\|\s*UMD\s*\|", r"Opening user mode device driver",
+                     r"Attempting to open mesh device", r"Starting devices in cluster")
+
 #: side-channel chatter from the tt-inference-server wrapper; says nothing about the boot
 IGNORE_RE = _rx(r"utils\.prompt_client", r"utils\.cache_monitor")
 
@@ -337,29 +346,60 @@ def _fmt_deadline(seconds: int) -> str:
     return f"{minutes} min"
 
 
+def stalled_at_device(last_line: str, silent_s: float) -> bool:
+    """Has the boot sat silent at device open for ``DEVICE_STALL_S``?"""
+    return silent_s >= DEVICE_STALL_S and any(rx.search(last_line) for rx in DEVICE_OPEN_RE)
+
+
 def diagnose_boot(tail: Sequence[str], *, exited: bool, target: str,
                   extra_args: Optional[Sequence[str]] = None,
-                  timeout_s: int = READY_TIMEOUT_S) -> dict:
+                  timeout_s: int = READY_TIMEOUT_S, stalled: bool = False,
+                  rerun: Optional[str] = None) -> dict:
     """Classify why a boot did not reach ready — text in, dict out.
 
     ``cause`` is the card title; ``detail`` one sentence of explanation; ``evidence`` one
     quoted log line; ``actions`` what to try. Never a dump of the last N lines: a container
     that CRASHED and one that is merely slow need different next steps, and the most common
-    crash here is an argument tt-model forwarded to the engine.
+    crash here is an argument tt-model forwarded to the engine. ``stalled`` means the wait
+    gave up on a boot stuck at device open (``stalled_at_device``). ``rerun`` is set when the
+    caller has already stopped a server that did not exit (``deploy up`` does): the command
+    that starts it again, offered instead of stop and serve.
     """
     joined = "\n".join(tail)
     follow = f"tt-model logs {target} -f"
     stop = f"tt-model stop {target}"
 
+    if stalled:
+        if rerun:
+            now = ("It has been stopped, which kills a boot stuck here and resets its chips "
+                   "together with every idle one.")
+            actions = [f"start it again:   {rerun}"]
+        else:
+            now = ("The container is still running and holds its chips. Stopping it kills it "
+                   "and resets its chips together with every idle one.")
+            actions = [f"stop it:          {stop}", f"serve it again:   tt-model serve {target}"]
+        return {
+            "cause": f"stuck at device open, no output for {_fmt_deadline(DEVICE_STALL_S)}",
+            "detail": "A healthy device open takes seconds; chips an earlier run left without a "
+                      "reset can hold a boot here for good. " + now,
+            "evidence": _evidence(tail),
+            "actions": actions + ["if it sticks again, reboot the host (issue #107)"],
+        }
+
     if not exited:
+        slow = ("A cold boot JIT-compiles kernels, which can take ~10 min the first time; it "
+                "may simply be slow. TT_MODEL_READY_TIMEOUT=<seconds> raises this bound")
+        if rerun:
+            detail = f"It has been stopped. {slow}."
+            actions = [f"start it again:   TT_MODEL_READY_TIMEOUT=<seconds> {rerun}"]
+        else:
+            detail = f"The container is still running. {slow}; --detach skips the wait."
+            actions = [f"keep watching:  {follow}", f"give up:        {stop}"]
         return {
             "cause": f"the server did not report ready within {_fmt_deadline(timeout_s)}",
-            "detail": "The container is still running. A cold boot JIT-compiles kernels, "
-                      "which can take ~10 min the first time; it may simply be slow. "
-                      "TT_MODEL_READY_TIMEOUT=<seconds> raises this bound; --detach skips "
-                      "the wait.",
+            "detail": detail,
             "evidence": _evidence(tail),
-            "actions": [f"keep watching:  {follow}", f"give up:        {stop}"],
+            "actions": actions,
         }
 
     bad = [a for a in (extra_args or []) if a.startswith("-")]

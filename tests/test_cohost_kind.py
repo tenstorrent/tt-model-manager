@@ -275,7 +275,7 @@ def test_serve_ends_on_the_group_card(gapped, tmp_path, monkeypatch, capsys):
                        "port_is_free": lambda p: True}.items():
         monkeypatch.setattr(container, attr, fake)
 
-    def fake_wait(name, probe, timeout_s=1800, on_line=None):
+    def fake_wait(name, probe, timeout_s=1800, on_line=None, stalled=None):
         for line in APP_BOOT:
             on_line(line)
         return container.ReadyResult(True, False, APP_BOOT[-3:], 42.0)

@@ -31,7 +31,13 @@ HEALTH_ONLY_TASKS = (
     "text-to-speech",
     "text-to-video",
     "image-classification",
+    "robotics",
 )
+# What to use instead, for a task whose request `check` cannot build.
+HEALTH_ONLY_HINTS = {
+    "robotics": "A policy takes an observation (camera images, robot state, an instruction), "
+                "not a prompt; TT-Robotics sends it one: `tt robotics check`",
+}
 
 _PROMPTS = {
     TEXT_GENERATION: DEFAULT_PROMPT,

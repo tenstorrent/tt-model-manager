@@ -386,6 +386,34 @@ class TestChecklist:
             assert len(row) <= 40, f"row wider than the terminal: {row!r}"
 
 
+# ── a step that says what it waits on ────────────────────────────────────────
+STEP_STATUS_PROG = """
+import sys, time; sys.path.insert(0, 'src')
+from tt_kernel import console
+with console.step('stopping my-model', status='waiting up to 2 min for it to exit') as st:
+    time.sleep(0.35)
+    st.detail('clean shutdown')
+"""
+
+
+class TestStepStatus:
+    def test_the_live_row_says_what_it_waits_on_and_the_result_drops_it(self):
+        raw = _pty_prog(STEP_STATUS_PROG, [])
+        assert "stopping my-model…  waiting up to 2 min for it to exit  0:00" in plain(raw)
+        screen = _final_screen(raw)
+        assert "✓ stopping my-model  clean shutdown" in screen
+        assert "waiting up to" not in screen and "⠋" not in screen
+
+    def test_piped_it_is_said_once_up_front(self):
+        res = subprocess.run([sys.executable, "-c", STEP_STATUS_PROG],
+                             capture_output=True, text=True, env=dict(os.environ, COLUMNS="100"))
+        assert res.returncode == 0, res.stderr
+        assert "\x1b" not in res.stdout
+        assert res.stdout.splitlines() == [
+            "stopping my-model…  waiting up to 2 min for it to exit",
+            "✓ stopping my-model  clean shutdown"]
+
+
 # ── package / package-thin speak through console.py ──────────────────────────
 @pytest.mark.parametrize("fn", ["package", "package_thin", "_ensure_repo",
                                 "_ensure_portable_wheel", "_vendor_dependencies"])
