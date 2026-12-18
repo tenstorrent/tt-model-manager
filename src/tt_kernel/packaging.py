@@ -1087,6 +1087,14 @@ export MODEL_WEIGHTS_DIR="$resolved_hf_model"
         )
     elif is_omni_kind:
         cmd_line = _omni_cmd_line(manifest, weights, weights_rev)
+        # CMD above expands "$HF_MODEL" while it is still the repo id (that is what --print shows).
+        # vLLM-Omni pipelines load from the path they are given, and some (Flux3) accept only a
+        # local folder, so rebuild CMD once the weights are resolved to the snapshot on disk.
+        if weight_prefetch:
+            weight_prefetch += (
+                "# Serve the resolved snapshot: vLLM-Omni loads from the path it's given.\n"
+                f"{cmd_line}\n"
+            )
     else:
         # Quote every author-controlled token independently before embedding it in the bash array.
         # In particular, repeated ``extra_args`` are argv, not a shell fragment: whitespace,

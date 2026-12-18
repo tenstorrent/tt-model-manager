@@ -329,3 +329,27 @@ def test_install_sh_omni_constraints_snippet_runs(tmp_path):
     assert any(line.startswith("pytest") for line in out) is False
     held = [line.split("==")[0] for line in out if "==" in line]
     assert set(held) <= set(packaging._OMNI_HELD_PACKAGES)
+
+
+def test_run_sh_serves_the_resolved_snapshot_not_the_repo_id(tmp_path):
+    """CMD is rebuilt after the weights resolve, so vLLM-Omni gets the local folder.
+
+    Some pipelines (Flux3) accept only a local package root; given the repo id they fail with
+    "model path must point at a ... package root".
+    """
+    staged, _ = _stage_diffusion(tmp_path)
+    run = (staged / "run.sh").read_text()
+    cmds = [line for line in run.splitlines() if line.startswith("CMD=(")]
+    assert len(cmds) == 2 and cmds[0] == cmds[1]
+    resolved = run.index('export HF_MODEL="$resolved_hf_model"')
+    rebuilt = run.rindex("CMD=(")
+    assert resolved < rebuilt < run.index('exec "${CMD[@]}"')
+    # --print (before the download) still shows the repo id.
+    assert run.index("CMD=(") < run.index('if [ "${TT_MODEL_PRINT') < resolved
+    probe = (f'PYBIN=py; HERE=/b; HF_MODEL=OpenMOSS-Team/MOSS-Image-Base; set -- --port 9; {cmds[0]}; '
+             f'HF_MODEL=/hf/snapshots/abc; {cmds[1]}; printf "%s\\n" "${{CMD[@]}}"')
+    words = subprocess.run(["bash", "-c", probe], capture_output=True, text=True,
+                           check=True).stdout.splitlines()
+    assert words[4] == "/hf/snapshots/abc"
+    assert words[words.index("--served-model-name") + 1] == "OpenMOSS-Team/MOSS-Image-Base"
+    assert words[-2:] == ["--port", "9"]
