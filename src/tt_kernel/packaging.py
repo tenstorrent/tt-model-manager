@@ -68,6 +68,33 @@ VLLM_COMMON_REQUIREMENTS = "vllm-common.txt"
 # kind="vllm-omni": the pinned vLLM-Omni common.txt, and the folder its deploy config is staged in.
 VLLM_OMNI_COMMON_REQUIREMENTS = "vllm-omni-common.txt"
 OMNI_DIR = "omni"
+
+
+def _major_minor(version: str) -> List[str]:
+    """``"v0.34.0+empty"`` -> ``["0", "34"]``: the part of a vLLM version vllm-omni pins to."""
+    return version.strip().lstrip("vV").split("+", 1)[0].split(".")[:2]
+
+
+def omni_vllm_mismatch(omni_version: str, vllm_version: str,
+                       vllm_wheel: Optional[Path] = None) -> Optional[str]:
+    """Why ``vllm_version`` / ``vllm_wheel`` can't run vLLM-Omni ``omni_version``, or None.
+
+    vLLM-Omni patches vLLM internals and supports only the vLLM release with its own major.minor;
+    under any other, install.sh succeeds and the server dies at startup. So a mismatch is refused
+    while staging, where the fix is one flag away.
+    """
+    want = _major_minor(omni_version)
+    if _major_minor(vllm_version) != want:
+        return (f"vllm-omni {omni_version} needs the matching vLLM: pass --vllm-version "
+                f"{'.'.join(want)}.x (got {vllm_version}).")
+    if vllm_wheel is not None:
+        m = _WHEEL_RE.match(Path(vllm_wheel).name)
+        if m is None:
+            return f"--vllm-wheel {Path(vllm_wheel).name!r} is not a wheel filename."
+        if _major_minor(m["ver"]) != want:
+            return (f"--vllm-wheel {Path(vllm_wheel).name} is vLLM {m['ver']}, but vllm-omni "
+                    f"{omni_version} needs vLLM {'.'.join(want)}.x.")
+    return None
 # Default upstream vLLM tag the vllm-tt-plugin builds against (empty target). Keep in step with the
 # plugin's docs/install-vllm-tt.sh (tenstorrent/vllm-tt-plugin).
 VLLM_VERSION = "0.25.1"
@@ -1538,6 +1565,9 @@ def stage_thin_package(
             raise ValueError(f"omni_deploy_config {str(omni_deploy_config)!r} is not a file")
         if weights is None:
             raise ValueError('kind="vllm-omni" requires weights (the model vLLM-Omni serves).')
+        mismatch = omni_vllm_mismatch(omni_version, vllm_version, vllm_wheel)
+        if mismatch:
+            raise ValueError(mismatch)
     elif kind == "vllm":
         if vllm_metadata is None:
             raise ValueError('kind="vllm" requires vllm_metadata (main_class + arch).')

@@ -750,17 +750,21 @@ def package_thin(
         '--metadata or --arch-name/--main-class), "tt-dit-server" (no tokens/KV-cache/'
         "continuous batching — needs --app instead, serves it directly with uvicorn; matches "
         'the same-named v5.1 CONTAINER kind) or "vllm-omni" (vllm serve --omni through the '
-        "plugin's vLLM-Omni stages — needs --omni-pipeline-class and/or --omni-deploy-config)."),
+        "plugin's vLLM-Omni stages — needs --omni-pipeline-class and/or --omni-deploy-config, "
+        "and the --vllm-version matching --omni-version)."),
     omni_pipeline_class: Optional[str] = typer.Option(
         None, "--omni-pipeline-class", help='--kind vllm-omni: the diffusion pipeline class '
         '("module.path.Class") run.sh passes as --custom-pipeline-args. Ship its code with '
         "--extra-code or --model-py."),
     omni_deploy_config: Optional[str] = typer.Option(
         None, "--omni-deploy-config", help="--kind vllm-omni: a vLLM-Omni deploy config (YAML) "
-        "staged under omni/ and passed as --deploy-config, e.g. the plugin's tt_llm pipeline."),
+        "staged under omni/ and passed as --deploy-config, e.g. the plugin's tt_llm pipeline. An "
+        "LLM stage such as tt_llm also needs --metadata (or --arch-name with --main-class): "
+        "run.sh sets TT_VLLM_BUILTIN_MODELS=0, so the plugin's built-in TT models are not "
+        "registered."),
     omni_version: str = typer.Option(
         "0.34.0", "--omni-version", help="--kind vllm-omni: the vllm-omni release to install "
-        "(aligned with --vllm-version)."),
+        "(pass the matching --vllm-version: same major.minor)."),
     omni_common_requirements: Optional[str] = typer.Option(
         None, "--omni-common-requirements", help="--kind vllm-omni: pinned copy of vLLM-Omni's "
         "requirements/common.txt, staged so installation does not fetch it from the tag."),
@@ -799,7 +803,9 @@ def package_thin(
         "Staged into the bundle so installation does not fetch mutable dependency input."),
     vllm_version: str = typer.Option(
         packaging.VLLM_VERSION, "--vllm-version", help="Upstream vLLM tag the plugin builds against "
-        "(empty target)."),
+        f"(empty target). Default {packaging.VLLM_VERSION}. --kind vllm-omni requires the vLLM "
+        "release matching --omni-version (same major.minor, e.g. --vllm-version 0.34.0 for "
+        "vllm-omni 0.34.0); staging refuses a mismatch, including a --vllm-wheel's version."),
     with_vllm: bool = typer.Option(
         True, "--vllm/--no-vllm", help="Install vLLM (empty target) for the vllm-tt-plugin. "
         "--no-vllm packages a non-vLLM model (no vLLM step)."),
@@ -921,6 +927,10 @@ def package_thin(
                 raise _err(f"{label} {value!r} is not a file.")
         if not weights:
             raise _err("--kind vllm-omni needs --weights (the model vLLM-Omni serves).")
+        mismatch = packaging.omni_vllm_mismatch(
+            omni_version, vllm_version, Path(vllm_wheel).expanduser() if vllm_wheel else None)
+        if mismatch:
+            raise _err(mismatch)
         # Optional here: only a stage that loads an EXTRA_MODELS_DIR model needs registering.
         if metadata:
             vmeta = json.loads(Path(metadata).expanduser().read_text())

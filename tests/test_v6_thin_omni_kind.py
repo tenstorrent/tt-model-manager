@@ -19,6 +19,8 @@ from tt_kernel.manifest import Manifest, WeightsRef
 _runner = CliRunner()
 
 PIPELINE = "ttnn_moss.omni_pipeline.TTMOSSImagePipeline"
+# The vLLM release vllm-omni 0.34.0 (the --omni-version default) runs on.
+OMNI_VLLM = "0.34.0"
 
 
 def _extra_code(tmp_path):
@@ -31,6 +33,7 @@ def _extra_code(tmp_path):
 
 def _stage_diffusion(tmp_path, **kw):
     staged = tmp_path / "thin-omni"
+    kw.setdefault("vllm_version", OMNI_VLLM)
     m = packaging.stage_thin_package(
         staged, name="moss-image-omni", arch="blackhole", model_py=None,
         tt_kernel_version="0.0.0", kind="vllm-omni", omni_pipeline_class=PIPELINE,
@@ -122,7 +125,7 @@ def test_deploy_config_is_staged_and_expanded_from_the_bundle(tmp_path):
     staged = tmp_path / "thin-llm"
     m = packaging.stage_thin_package(
         staged, name="qwen3-8b-omni", arch="blackhole", model_py=None, tt_kernel_version="0.0.0",
-        kind="vllm-omni", omni_deploy_config=_deploy_config(tmp_path),
+        kind="vllm-omni", omni_deploy_config=_deploy_config(tmp_path), vllm_version=OMNI_VLLM,
         weights=WeightsRef(repo="Qwen/Qwen3-8B"),
     )
     assert m.deps.omni.deploy_config == "omni/tt_llm.yaml"
@@ -141,7 +144,7 @@ def test_llm_stage_registers_its_extra_models_dir_entrypoint(tmp_path):
     staged = tmp_path / "thin-llm"
     m = packaging.stage_thin_package(
         staged, name="my-llm", arch="blackhole", model_py=None, tt_kernel_version="0.0.0",
-        kind="vllm-omni", omni_deploy_config=_deploy_config(tmp_path),
+        kind="vllm-omni", omni_deploy_config=_deploy_config(tmp_path), vllm_version=OMNI_VLLM,
         vllm_metadata={"arch": "MyForCausalLM", "main_class": "my_model:MyModel"},
         weights=WeightsRef(repo="me/my-llm"),
     )
@@ -268,7 +271,7 @@ def test_cli_package_thin_omni_stage_only(tmp_path):
         "package-thin", "--arch", "blackhole", "--kind", "vllm-omni",
         "--omni-pipeline-class", PIPELINE, "--extra-code", str(_extra_code(tmp_path)),
         "--weights", "OpenMOSS-Team/MOSS-Image-Base", "--env", "MOSS_MESH=1x1",
-        "--out", str(out),
+        "--vllm-version", OMNI_VLLM, "--out", str(out),
     ])
     assert res.exit_code == 0, res.output
     m = Manifest.from_json((out / "tt_kernel_manifest.json").read_text())
@@ -353,3 +356,72 @@ def test_run_sh_serves_the_resolved_snapshot_not_the_repo_id(tmp_path):
     assert words[4] == "/hf/snapshots/abc"
     assert words[words.index("--served-model-name") + 1] == "OpenMOSS-Team/MOSS-Image-Base"
     assert words[-2:] == ["--port", "9"]
+
+
+# vLLM-Omni runs only on the vLLM release with its own major.minor. Under the vllm kind's default
+# vLLM, install.sh succeeds and the server dies at startup, so staging refuses the mismatch.
+def test_omni_kind_refuses_the_default_vllm_version(tmp_path):
+    assert packaging.VLLM_VERSION.split(".")[:2] != OMNI_VLLM.split(".")[:2]
+    with pytest.raises(ValueError, match="needs the matching vLLM: pass --vllm-version 0.34"):
+        packaging.stage_thin_package(
+            tmp_path / "s", name="x", arch="blackhole", model_py=None, tt_kernel_version="0.0.0",
+            kind="vllm-omni", omni_pipeline_class=PIPELINE, weights=WeightsRef(repo="o/m"),
+        )
+    assert not (tmp_path / "s").exists()
+
+
+@pytest.mark.parametrize("vllm_version", ["0.34.0", "0.34.2", "v0.34.1"])
+def test_omni_kind_accepts_a_matching_vllm_version(tmp_path, vllm_version):
+    _, m = _stage_diffusion(tmp_path, vllm_version=vllm_version)
+    assert m.deps.vllm.version == vllm_version
+
+
+def test_omni_kind_refuses_a_vllm_wheel_of_another_version(tmp_path):
+    wheel = tmp_path / "vllm-0.25.1+empty-cp312-cp312-linux_x86_64.whl"
+    wheel.write_bytes(b"")
+    with pytest.raises(ValueError, match=r"--vllm-wheel .* is vLLM 0\.25\.1\+empty"):
+        _stage_diffusion(tmp_path, vllm_wheel=wheel)
+
+
+def test_omni_kind_accepts_a_matching_vllm_wheel(tmp_path):
+    wheel = tmp_path / "vllm-0.34.0+empty-cp312-cp312-linux_x86_64.whl"
+    wheel.write_bytes(b"")
+    staged, m = _stage_diffusion(tmp_path, vllm_wheel=wheel)
+    assert m.deps.vllm.wheel == f"wheels/{wheel.name}"
+
+
+def test_vllm_kind_keeps_its_default_vllm_version(tmp_path):
+    model_py = tmp_path / "model.py"
+    model_py.write_text("class C: pass\n")
+    m = packaging.stage_thin_package(
+        tmp_path / "v", name="x", arch="blackhole", model_py=model_py, tt_kernel_version="0.0.0",
+        vllm_metadata={"arch": "X", "main_class": "model:C"},
+    )
+    assert m.deps.vllm.version == packaging.VLLM_VERSION
+
+
+_OMNI_CLI = ["package-thin", "--arch", "blackhole", "--kind", "vllm-omni",
+             "--omni-pipeline-class", PIPELINE, "--weights", "o/m"]
+
+
+def test_cli_omni_without_vllm_version_is_refused(tmp_path):
+    res = _runner.invoke(cli.app, [*_OMNI_CLI, "--out", str(tmp_path / "s")])
+    assert res.exit_code != 0
+    assert "pass --vllm-version 0.34" in res.output
+    assert not (tmp_path / "s").exists()
+
+
+def test_cli_omni_refuses_a_mismatched_vllm_wheel(tmp_path):
+    wheel = tmp_path / "vllm-0.25.1+empty-cp312-cp312-linux_x86_64.whl"
+    wheel.write_bytes(b"")
+    res = _runner.invoke(cli.app, [*_OMNI_CLI, "--vllm-version", OMNI_VLLM,
+                                   "--vllm-wheel", str(wheel), "--out", str(tmp_path / "s")])
+    assert res.exit_code != 0
+    assert "is vLLM 0.25.1+empty" in res.output
+
+
+def test_cli_help_documents_the_omni_vllm_version():
+    res = _runner.invoke(cli.app, ["package-thin", "--help"], env={"COLUMNS": "200"})
+    text = " ".join(res.output.split())
+    assert "--kind vllm-omni requires the vLLM release matching --omni-version" in text
+    assert "TT_VLLM_BUILTIN_MODELS=0" in text
