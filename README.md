@@ -48,8 +48,8 @@ place of the `tt-model` command:
 The full mapping is in the Tenstorrent CLI's
 [DEVELOPERS.md](https://github.com/tenstorrent/tt-cli/blob/main/docs/DEVELOPERS.md).
 
-**Install from a clone only to develop `tt-model` itself.** `tt-model` is not on the Python
-Package Index (PyPI). It needs Python 3.10 or newer:
+**Install from a clone to develop `tt-model` itself or to author a v5.1 container package.**
+`tt-model` is not on the Python Package Index (PyPI). It needs Python 3.10 or newer:
 
 ```bash
 git clone https://github.com/tenstorrent/tt-model-manager && cd tt-model-manager
