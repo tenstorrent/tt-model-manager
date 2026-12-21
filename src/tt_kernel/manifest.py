@@ -142,13 +142,41 @@ class Vllm(BaseModel):
     wheel: Optional[str] = None
 
 
+class VllmOmni(BaseModel):
+    """How a ``kind: vllm-omni`` v6 thin bundle installs and launches vLLM-Omni.
+
+    vLLM-Omni (vllm-project/vllm-omni) serves a model as a pipeline of stages with
+    ``vllm serve <model> --omni``; the ``vllm-tt-plugin`` runs those stages on TT hardware. The
+    install mirrors the plugin's ``docs/install-vllm-omni.sh``: the PyPI ``vllm-omni`` wheel with
+    ``--no-deps`` (its setup picks platform requirements on the build machine), then its
+    ``requirements/common.txt`` under the vLLM override set, with the venv's torch/numpy/
+    transformers held as installed so ttnn's numpy<2 survives.
+
+    The stage layout comes from one or both of: ``pipeline_class`` (``"module.Class"``, passed as
+    ``--custom-pipeline-args``) for a diffusion model whose pipeline class ships in the bundle, and
+    ``deploy_config`` (a bundle-relative YAML, passed as ``--deploy-config``) for anything that
+    needs explicit stages, such as the plugin's ``tt_llm`` pipeline for a text LLM.
+    """
+
+    version: str = "0.34.0"                     # vllm-omni release aligned with the pinned vLLM
+    # bundle-relative pinned copy of vLLM-Omni's requirements/common.txt; None => fetch from the tag
+    common_requirements: Optional[str] = None
+    pipeline_class: Optional[str] = None        # "module.Class" for --custom-pipeline-args
+    deploy_config: Optional[str] = None         # bundle-relative YAML for --deploy-config
+
+
 # Every value ``Deps.kind`` accepts. Kept as a single source of truth so the CLI (fail-fast, a
 # clean error before any staging work happens) and ``stage_thin_package``/``render_run_sh``
 # (defense-in-depth for callers that build a ``Deps`` directly) validate against the same list.
-THIN_KINDS = ("vllm", "tt-dit-server")
+THIN_KINDS = ("vllm", "tt-dit-server", "vllm-omni")
+
+# The kinds whose run.sh launches vLLM (and so whose install.sh builds it). Every other kind serves
+# ``Deps.app`` with uvicorn.
+VLLM_THIN_KINDS = ("vllm", "vllm-omni")
 
 # A thin kind's task when the author states none (as the container launchers' DEFAULT_PIPELINE_TAG).
-# A tt-dit-server app's API is its author's own, so it has no default.
+# A tt-dit-server app's API is its author's own, and a vllm-omni pipeline's task depends on its
+# stages (image, speech, ...), so neither has a default.
 THIN_DEFAULT_PIPELINE_TAG: Dict[str, Optional[str]] = {"vllm": "text-generation"}
 
 # A Hub task id's shape ("text-to-image"); not a closed list, since the Hub adds tasks.
@@ -201,7 +229,10 @@ class Deps(BaseModel):
     (optionally) ``vllm``. ``"tt-dit-server"`` serves ``app`` directly with ``uvicorn`` instead —
     no vLLM engine, no ``entrypoint``/``vllm_metadata.json`` — for a model with no tokens/KV-cache/
     continuous batching (diffusion, vision-language-action, ...), matching what the same-named
-    container kind already does. See issue #29 and ``docs/thin_packages.md`` for the design note
+    container kind already does. ``"vllm-omni"`` runs ``vllm serve <weights> --omni`` with the
+    stage layout in ``omni`` (see ``VllmOmni``); it installs vLLM and the plugin as ``"vllm"`` does,
+    plus vLLM-Omni, and takes ``Manifest.entrypoint`` only when a stage loads an
+    ``EXTRA_MODELS_DIR`` model. See issue #29 and ``docs/thin_packages.md`` for the design note
     this follows.
     """
 
@@ -231,17 +262,21 @@ class Deps(BaseModel):
     verify: List[str] = Field(default_factory=list)
     kind: str = "vllm"                       # one of THIN_KINDS (see class docstring)
     # The ASGI entrypoint ("module:attribute") a "tt-dit-server" kind serves with uvicorn — the v6
-    # analog of ContainerSpec.runtime["app"]. Unused (must be None) for kind="vllm".
+    # analog of ContainerSpec.runtime["app"]. Unused (must be None) for the vLLM kinds.
     app: Optional[str] = None
+    # vLLM-Omni install + stage layout for kind="vllm-omni" (None for every other kind).
+    omni: Optional[VllmOmni] = None
     # The v6 analog of ContainerSpec.card. None means "cannot tell", not "no task".
     card: Optional["CardSpec"] = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_fields(self, handler):
-        """Leave ``custom_ops`` / ``card`` out when empty so a bundle carries no stray field."""
+        """Leave ``custom_ops`` / ``omni`` / ``card`` out when empty so a bundle carries no stray field."""
         data = handler(self)
         if not self.custom_ops:
             data.pop("custom_ops", None)
+        if self.omni is None:
+            data.pop("omni", None)
         if self.card is None:
             data.pop("card", None)
         return data
