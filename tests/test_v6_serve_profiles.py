@@ -9,9 +9,11 @@ chips, mesh, env and argv the server would have started with.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -19,6 +21,7 @@ from typer.testing import CliRunner
 from tt_kernel import cli, localdb, packaging
 from tt_kernel.manifest import (
     Deps, Manifest, Mesh, Producer, Resources, ThinProfile, check_thin_profiles, compare,
+    fitting_thin_profile,
 )
 from tt_kernel.metal import LocalEnv
 
@@ -398,3 +401,74 @@ def test_ps_shows_a_bundles_profile(home):
         assert [(r["repo"], r["profile"]) for r in rows] == [(_ID, "p150")]
     finally:
         proc.kill()
+
+
+# --- review follow-ups ---------------------------------------------------------------------------
+
+def test_a_profile_that_changes_chip_count_must_set_a_named_mesh():
+    # A named mesh carries no chip count, so the NxM check cannot catch it: P150x2 on one chip.
+    named = Mesh(devices=2, topology="P150x2")
+    with pytest.raises(ValueError, match="inherits the bundle's mesh P150x2; set the profile's mesh"):
+        check_thin_profiles([ThinProfile(name="p150", device_count=1)], None, kind="vllm",
+                            device_count=2, mesh=named)
+    # Keeping the chip count, or naming the profile's own mesh, is fine.
+    check_thin_profiles([ThinProfile(name="bh2"), ThinProfile(name="p150", device_count=1,
+                                                              mesh="P150")],
+                        None, kind="vllm", device_count=2, mesh=named)
+
+
+@pytest.mark.parametrize("host, want", [(1, "p150"), (2, None), (4, None), (0, None)])
+def test_fitting_profile_is_suggested_only_when_the_default_does_not_fit(host, want):
+    assert fitting_thin_profile(_manifest(serve_profiles=PROFILES), host) == want
+
+
+def test_no_fitting_profile_is_suggested_when_none_fits():
+    m = _manifest(serve_profiles=[ThinProfile(name="bh2")])
+    assert fitting_thin_profile(m, 1) is None
+    assert fitting_thin_profile(_manifest(), 1) is None  # no profiles at all
+
+
+def _hub_bundle(monkeypatch, tmp_path, *, host_devices):
+    staged = _bundle(tmp_path / "src")
+    monkeypatch.setenv("TT_MODEL_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(cli.metal, "local_env",
+                        lambda **k: LocalEnv(arch="blackhole", device_count=host_devices))
+    monkeypatch.setattr(cli.hub, "latest_revision", lambda *a, **k: "sha")
+
+    def _download(repo_id, revision, dest):
+        shutil.copytree(staged, Path(dest) / "snap")
+        return Path(dest) / "snap"
+
+    monkeypatch.setattr(cli.hub, "download_bundle", _download)
+    monkeypatch.setattr(cli.runtime, "install_self_contained",
+                        lambda bundle, venv: venv / "bin" / "python")
+
+
+def test_pull_names_a_profile_that_fits_this_host(home, monkeypatch):
+    _hub_bundle(monkeypatch, home, host_devices=1)
+    res = _runner.invoke(cli.app, ["pull", _ID])
+    assert res.exit_code == 0, res.output
+    out = " ".join(res.output.split())
+    assert "default profile bh2 needs 2 chip(s) and this host has 1" in out
+    assert f"Serve: tt-model serve {_ID} --profile p150" in out
+
+
+def test_pull_on_a_host_that_fits_the_default_suggests_no_profile(home, monkeypatch):
+    _hub_bundle(monkeypatch, home, host_devices=2)
+    res = _runner.invoke(cli.app, ["pull", _ID])
+    assert res.exit_code == 0, res.output
+    out = " ".join(res.output.split())
+    assert f"Serve: tt-model serve {_ID}" in out and "--profile" not in out
+
+
+def test_first_serve_refuses_an_unknown_profile_before_installing(home, monkeypatch):
+    _hub_bundle(monkeypatch, home, host_devices=2)
+
+    def _no_install(*a, **k):
+        raise AssertionError("installed before the profile name was checked")
+
+    monkeypatch.setattr(cli, "_install_self_contained", _no_install)
+    res = _runner.invoke(cli.app, ["serve", _ID, "--profile", "p15O", "--no-update-check"])
+    assert res.exit_code != 0
+    out = " ".join(res.output.split())
+    assert "no serve profile named 'p15O'" in out and "bh2, p150" in out

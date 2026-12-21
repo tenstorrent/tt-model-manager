@@ -299,6 +299,11 @@ def check_thin_profiles(
             where = "" if p.mesh is not None else " (inherited from the bundle; set the profile's mesh)"
             raise ValueError(f"profile {p.name!r}: mesh {topology}{where} is "
                              f"{int(grid[1]) * int(grid[2])} chip(s) but device_count is {count}")
+        if p.mesh is None and topology and not grid and count != device_count:
+            # A named mesh (e.g. P150x2) carries no chip count to check, so a profile that
+            # changes the chip count must say which mesh it runs.
+            raise ValueError(f"profile {p.name!r}: uses {count} chip(s) but inherits the bundle's "
+                             f"mesh {topology}; set the profile's mesh")
         if kind == "tt-dit-server" and p.extra_args:
             raise ValueError(f"profile {p.name!r}: kind tt-dit-server serves its app with uvicorn "
                              "and takes no extra_args")
@@ -766,6 +771,24 @@ class CompatibilityReport(BaseModel):
     def forceable(self) -> bool:
         """True when the only blockers are non-fatal (installable with --force)."""
         return bool(self.issues) and not self.has_fatal
+
+
+def fitting_thin_profile(manifest: Manifest, host_devices: int) -> Optional[str]:
+    """A serve profile to suggest when the default one needs more chips than the host has.
+
+    None when there is nothing to suggest: no profiles, an unknown chip count, a default that
+    fits, or no profile that fits. Otherwise the profile using the most chips that still fit
+    (the first such one, in the author's order).
+    """
+    default = manifest.default_thin_profile()
+    if default is None or not host_devices:
+        return None
+    counts = {p.name: manifest.with_thin_profile(p.name).device_count
+              for p in manifest.thin_profiles}
+    if counts[default] <= host_devices:
+        return None
+    fits = [n for n, c in counts.items() if c <= host_devices]
+    return max(fits, key=lambda n: counts[n]) if fits else None
 
 
 def compare(manifest: Manifest, local: "LocalEnv") -> CompatibilityReport:  # noqa: F821
