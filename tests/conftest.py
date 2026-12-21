@@ -23,6 +23,13 @@ def _no_forced_color(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_xdg_cache_home(monkeypatch):
+    """tt-model's caches follow ``XDG_CACHE_HOME``: unset it so a test that points only HOME at a
+    tmp dir cannot write to the developer's real cache. A test that wants it sets it."""
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _hugepages_reachable(monkeypatch):
     """Treat the real ``/dev/hugepages-1G`` as reachable so device tests stay hermetic.
 

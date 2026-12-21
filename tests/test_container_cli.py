@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from tt_kernel import cli, console, container, container_cli, hub
+from tt_kernel import cli, console, container, container_cli, hub, localdb, runtime
 from tt_kernel.container_manifest import ContainerManifest
 from tt_kernel.manifest import Manifest
 
@@ -31,10 +31,9 @@ runner = CliRunner()
 def _isolated_cache(monkeypatch, tmp_path_factory):
     """Keep every test out of the developer's real caches.
 
-    Two roots matter and they are read from different places: localdb uses
-    XDG_CACHE_HOME, while pull_dir() and model_cache_dir() use Path.home(). Setting only
-    one let tests write real files — an `org/x` entry kept reappearing in the developer's
-    own `tt-model list`.
+    tt-model's caches follow XDG_CACHE_HOME, else ~/.cache, so both are pointed here. When
+    they were read from different places, setting only one let tests write real files — an
+    `org/x` entry kept reappearing in the developer's own `tt-model list`.
     """
     root = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(root))
@@ -1271,6 +1270,56 @@ def test_pull_preflights_without_requiring_a_card(tmp_path, monkeypatch):
     monkeypatch.setattr(container_cli, "_download_weights", lambda r, **kw: Path("/w"))
     container_cli.pull_container("org/x", None, _manifest(tmp_path), no_weights=True)
     assert seen == {"need_devices": False}
+
+
+# ------------------------------------------------------------------ XDG_CACHE_HOME
+#
+# On a QuietBox 2 with XDG_CACHE_HOME set, a cold serve still wrote 502 MB to
+# ~/.cache/tt-model: only the index (installed.json) followed the variable.
+
+
+def _xdg(monkeypatch, tmp_path):
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg))
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.delenv(runtime.ENV_MODELS_DIR, raising=False)
+    return xdg
+
+
+def test_every_tt_model_cache_follows_xdg_cache_home(tmp_path, monkeypatch):
+    xdg = _xdg(monkeypatch, tmp_path)
+    m = _manifest(tmp_path)
+    root = xdg / "tt-model"
+    assert container_cli.pull_dir("org/x") == root / "pulled" / "org__x"
+    assert {container.model_cache_dir(m).parent, container.model_weight_cache_dir(m).parent,
+            container.model_tensor_cache_dir(m).parent} == {root / m.name}
+    assert runtime.resolve_models_dir(None, "org/x") == root / "models" / "org" / "x"
+    assert localdb._index_path() == root / "installed.json"
+    # where huggingface_hub puts its own cache, and so what the container mounts as /hf
+    assert container.hf_home() == xdg / "huggingface"
+
+
+def test_a_pull_writes_nothing_under_home_when_xdg_cache_home_is_set(tmp_path, monkeypatch):
+    xdg = _xdg(monkeypatch, tmp_path)
+    container_cli.pull_container("org/x", None, _manifest(tmp_path), no_weights=True)
+    assert (xdg / "tt-model" / "pulled" / "org__x" / "tt_kernel_manifest.json").is_file()
+    assert container_cli.load_pulled("org/x") is not None
+    assert not (pathlib.Path.home() / ".cache").exists()
+
+
+def test_a_package_pulled_under_home_cache_is_still_found_through_the_index(
+        tmp_path, monkeypatch):
+    """A package pulled while only the index followed XDG_CACHE_HOME has its manifest under
+    ~/.cache, at the path the index recorded; stop and serve --local-only must still find it."""
+    _xdg(monkeypatch, tmp_path)
+    m = _manifest(tmp_path)
+    old = pathlib.Path.home() / ".cache" / "tt-model" / "pulled" / "org__x" / "tt_kernel_manifest.json"
+    old.parent.mkdir(parents=True)
+    old.write_text(m.to_json())
+    localdb.record("org/x", {"repo_id": "org/x", "container": True, "manifest": str(old)})
+    assert container_cli.resolve_target("org/x").name == m.name
+    localdb.record("org/x", {"repo_id": "org/x", "container": False, "manifest": str(old)})
+    assert container_cli.resolve_target("org/x") is None  # a later v5/v6 install wins
 
 
 # ------------------------------------------------------------------ missing image

@@ -10,6 +10,7 @@ tagged ``tt-model-cache`` so ``search`` can filter for it.
 from __future__ import annotations
 
 import glob
+import logging
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -1279,3 +1280,29 @@ def progress_bridge(label: str):
             _ActivityTqdm._live.clear()
 
     return _ctx()
+
+
+# ------------------------------------------------------------------- Hub log records
+class _NoteHandler(logging.Handler):
+    """huggingface_hub's warnings as notes. Its own handler writes them raw to the stderr it
+    saw at import, onto the spinner's row and past ``step()``'s capture."""
+
+    def emit(self, record):
+        from . import console
+
+        text = record.getMessage()
+        if "unauthenticated requests" in text:  # the Hub's warning on an anonymous download
+            text = ("downloading from Hugging Face without a token, so the Hub's lower rate "
+                    "limits apply; tt-model login (or HF_TOKEN) raises them")
+        console.note(text.removeprefix("Warning: "), marker="!", style="warning", err=True)
+
+
+def route_hub_logging() -> None:
+    """Send huggingface_hub's log records through ``console`` instead of its own handler."""
+    from huggingface_hub.utils import logging as _hf_logging  # noqa: F401 -- adds its handler
+
+    root = logging.getLogger("huggingface_hub")
+    for h in [h for h in root.handlers if not isinstance(h, _NoteHandler)]:
+        root.removeHandler(h)
+    if not root.handlers:
+        root.addHandler(_NoteHandler())

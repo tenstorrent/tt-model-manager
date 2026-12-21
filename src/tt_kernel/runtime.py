@@ -25,15 +25,15 @@ def resolve_models_dir(models_dir: Optional[str], repo_id: str) -> Path:
     """Where to download a model's weights / install its bundle.
 
     Resolution (env-then-flag): ``--models-dir`` > ``TT_MODEL_MODELS_DIR`` >
-    ``~/.cache/tt-model/models``. The repo id is nested as ``<base>/<org>/<name>`` (no
-    slash-flattening) so the path round-trips cleanly for ``rm``/serve and never collides.
+    ``$XDG_CACHE_HOME/tt-model/models`` (default ``~/.cache``). The repo id is nested as
+    ``<base>/<org>/<name>`` (no slash-flattening) so the path round-trips cleanly for
+    ``rm``/serve and never collides.
     """
     explicit = models_dir if models_dir is not None else compat.env(ENV_MODELS_DIR)
     if explicit:
         base = Path(explicit).expanduser()
     else:
-        home = os.environ.get("HOME")
-        base = compat.data_dir(Path(home) / ".cache" if home else Path("/tmp")) / "models"
+        base = compat.cache_dir() / "models"
     # repo_id is "org/name" (or just "name"); keep its structure under base.
     return base.joinpath(*repo_id.split("/"))
 
@@ -50,8 +50,7 @@ def serve_hub_cache(install_dir: Path, *, thin: bool) -> Path:
     if os.environ.get("HF_HOME"):
         return Path(os.environ["HF_HOME"]) / "hub"
     if thin:
-        xdg = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-        return Path(xdg) / "huggingface" / "hub"
+        return compat.cache_base() / "huggingface" / "hub"
     return install_dir / ".hf" / "hub"
 
 

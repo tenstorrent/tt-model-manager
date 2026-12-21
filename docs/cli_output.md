@@ -52,6 +52,10 @@ belongs to the served process rather than the CLI, and stays as-is.
 - Third-party progress bars are a second live writer on the same row. `tt-model` suppresses
   them in-phase (`HF_HUB_DISABLE_PROGRESS_BARS`) and bridges them into the activity row via
   `tqdm_class`; do not re-enable them.
+- huggingface_hub logs through a handler of its own, bound to the stderr it saw at import, so
+  its lines land on the spinner's row and get past `step()`'s capture. The CLI swaps that
+  handler for one that writes `console.note(..., err=True)` (`hub.route_hub_logging`). The
+  common case is the Hub's warning on a download made without a token.
 - **Stop the spinner before handing the terminal to a foreground child.** `serve` execs
   vLLM into the foreground; a still-ticking ticker and vLLM fight for the row.
 
