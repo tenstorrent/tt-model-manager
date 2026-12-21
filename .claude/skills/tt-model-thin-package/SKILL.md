@@ -19,7 +19,7 @@ exactly what was verified and what was not. **Never claim the bundle works witho
   constraints.txt              fully resolved pins for every install step (--constraints)
   wheels/
     <model>_ops-*.whl          custom kernels via ttnn.generic_op (--ops-wheel) — only if you need any
-    tt_transformers-*.whl      TOOLING ONLY, no models/ (until tt-transformers publishes to PyPI)
+    tt_transformers-*.whl      TOOLING ONLY, no models/
     vllm_tt_plugin-*.whl       (--plugin-wheel)
     vllm-*+empty-*.whl         prebuilt empty-target vLLM (--vllm-wheel)
 ```
@@ -31,12 +31,11 @@ Each layer has one right answer. The wrong answers all exist in published bundle
 | engine | **stock `ttnn` from PyPI** | ship a forked or custom-built `ttnn` (a `+local` version tag is the tell) |
 | custom kernels | a **`generic_op` wheel** via `--ops-wheel` | compile kernels into `ttnn` |
 | tooling | **tt-transformers, tooling only** | contribute your model *into* tt-transformers; ship a tt-transformers wheel that still carries `models/` |
-| model code | **inside the bundle**, via `--extra-code` | pin a whole-`models/`-tree wheel (e.g. `tt-metal-models`) to run one model — it ships every other model's code with yours |
+| model code | **inside the bundle**, via `--extra-code` | pin a whole-`models/`-tree wheel to run one model — it ships every other model's code with yours |
 | dependency safety | **`--constraints` with fully resolved pins** | rely on index order; put `--extra-index-url` in `requirements.txt` |
 | serving capabilities | **declare `--tool-parser` / `--reasoning-parser`** | leave them unset (tools silently unavailable; reasoning mixed into `content`) |
 
-Why tt-transformers is tooling only: models are being moved out of it, so a model contributed
-into it has no future home there. Depend on its tooling API — in practice
+Why tt-transformers is tooling only: a bundle carries its own model code. Depend on its tooling API — in practice
 `modules.lightweightmodule`, `sampling`, `tensor_utils`, `device_utils`, `modules.tt_ccl` — and
 ship your model yourself.
 
@@ -58,7 +57,7 @@ Answer each before building anything. A "no" is a stop-and-fix, not a footnote.
 
 ## Step 2 — Lay out the inputs
 
-**2a. Tooling-only tt-transformers wheel** (until tt-transformers publishes). From the wheel you
+**2a. Tooling-only tt-transformers wheel.** From the wheel you
 develop against: delete everything in `tt_transformers/models/` except `__init__.py`, remove any
 `Requires-Dist` on your model's own packages (e.g. your ops wheel), drop the stale `RECORD`, and
 repack with `python -m wheel pack`.

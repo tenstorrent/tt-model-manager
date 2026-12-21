@@ -9,7 +9,7 @@ card + firmware on the box. Two schemas are supported:
 - **v5 "fat"** (``bundled``): the platform artifacts the author built — *their* ttnn wheel
   (custom kernels compiled in), an empty-target vLLM wheel, the plugin wheel, and the modified
   metal tree — are embedded in the bundle and installed into a fresh venv.
-- **v6 "thin"** (``deps``): the venv is built from pip dependency pins (ttnn / tt-metal-models)
+- **v6 "thin"** (``deps``): the venv is built from pip dependency pins (stock ttnn)
   plus bundled wheels (the vLLM plugin + generic_op), with an empty-target vLLM build step.
 
 Both render the same plugin-owned ``vllm_metadata.json`` (``EXTRA_MODELS_DIR`` contract) from
@@ -175,8 +175,8 @@ class Deps(BaseModel):
     """v6 "thin" bundle: the per-model venv is built from pip dependency pins + bundled wheels,
     not from embedded platform wheels (see issue #29).
 
-    ``requirements`` (a file shipped in the bundle) lists the pins — ``ttnn`` (team-provided /
-    PyPI), the ``tt-metal-models`` wheel, etc. ``wheels_dir`` is a bundle folder of shipped wheels
+    ``requirements`` (a file shipped in the bundle) lists the pins — stock ``ttnn``
+    from PyPI and the model's own dependencies. ``wheels_dir`` is a bundle folder of shipped wheels
     added to the install via ``--find-links``: ``wheels`` (the ``vllm-tt-plugin`` and the model's
     ``generic_op`` custom-op wheel) and ``models_wheels`` are installed BY PATH. The latter holds
     model-library wheels whose exact bytes are part of the qualified bundle. ``vllm`` describes
@@ -206,7 +206,7 @@ class Deps(BaseModel):
     """
 
     python: Optional[str] = None            # pinned interpreter (major.minor), uv provisions
-    requirements: str = "requirements.txt"  # pip pins from an index: ttnn, tt-metal-models, ...
+    requirements: str = "requirements.txt"  # pip pins from an index: ttnn and the model's deps
     # Bundle-relative wheels installed BY PATH (things not on a pinnable index): the ``vllm-tt-plugin``
     # and any ``generic_op`` custom-op wheel. Installed AFTER vLLM (see ``vllm``).
     wheels: List[str] = Field(default_factory=list)

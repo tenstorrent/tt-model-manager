@@ -8,12 +8,8 @@
 > **stock `ttnn`** from PyPI, tt-transformers as **tooling only**, the **model's own code shipped in
 > the bundle** (`extra_code/`), and custom kernels only as **`generic_op` wheels**.
 >
-> An earlier revision of this page planned for a thin bundle to pin one **models wheel**,
-> `tt-metal-models` ([`tt-metal#54478`](https://github.com/tenstorrent/tt-metal/pull/54478)), which
-> packages the *whole* `models/` tree. That is no longer the recommended shape: it ships every
-> other model's code with yours (thousands of files to run a few dozen), and tt-transformers is
-> becoming tooling only, with models living with their own bundles. Do not build a `tt-metal-models`
-> wheel to make a thin bundle work.
+> Do not pin a wheel of the *whole* `models/` tree to make a thin bundle work. It ships every
+> other model's code with yours (thousands of files to run a few dozen).
 
 A **thin (v6) bundle** keeps the self-contained boundary between models (its own uv-managed venv)
 but builds that venv from **pip dependency pins plus bundled wheels**, with the model's code
@@ -30,7 +26,7 @@ shipped in the bundle, instead of embedding the full platform. There is **no emb
   vllm-overrides.txt          # numpy<2 / opencv pins for the empty-target vLLM build (see below)
   wheels/                     # bundled wheels installed BY PATH: vllm-tt-plugin (the vLLM integration),
                               # any generic_op custom-op wheel, a tooling-only tt-transformers wheel
-                              # (until it publishes) [+ optional prebuilt vLLM wheel]
+                              # [+ optional prebuilt vLLM wheel]
   extra_code/                 # the model's own code (and any pure-Python ops), first on PYTHONPATH (issue #127)
   vllm_models/<name>/vllm_metadata.json   # EXTRA_MODELS_DIR contract (arch -> main_class)
   install.sh  run.sh
@@ -133,7 +129,7 @@ the generated `install.sh` and `run.sh`.
 The engine, bundle, and install are **modality-agnostic** and shared. The one modality-specific
 layer is the **serving front end**, picked by `deps.kind` (default `"vllm"`, the only behavior v6
 had before this field existed). It sits inside the `Deps` block rather than as a new top-level
-`serve.kind` (an earlier revision of this doc anticipated the latter) to match how the v5.1
+`serve.kind` to match how the v5.1
 CONTAINER schema already scopes its own `kind` inside its own schema-specific block
 (`ContainerSpec.kind`, see `launchers.py`) rather than as a separate manifest field.
 
@@ -212,7 +208,7 @@ what you have to where it lands.
 | your model's **code**, as its own package, built on tt-transformers' **tooling** | `extra_code/<model_pkg>/`, first on PYTHONPATH |
 | a thin **`model.py`** that imports your ops wheel and re-exports the vLLM adapter class | shipped at the bundle root; `--main-class model:<Class>` |
 | *(if you wrote custom kernels)* a **`generic_op` wheel**, running on **stock** `ttnn` | `wheels/`, installed by path (`--ops-wheel`); recorded in `deps.custom_ops` |
-| the tt-transformers you built against | a **tooling-only** wheel (no `models/`) in `wheels/`, installed by path, until tt-transformers publishes |
+| the tt-transformers you built against | a **tooling-only** wheel (no `models/`) in `wheels/`, installed by path |
 | the **exact `ttnn` version** you ran (stock, from PyPI) | `requirements.txt` pin |
 | every resolved package version (`uv pip freeze`) | `constraints.txt` (`--constraints`) |
 | the **`vllm-tt-plugin`** wheel (the vLLM integration) | `wheels/`, installed by path |

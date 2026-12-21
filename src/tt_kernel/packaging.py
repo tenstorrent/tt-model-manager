@@ -614,7 +614,7 @@ def render_install_sh(manifest: Manifest) -> str:
     # --link-mode=copy: copy wheel contents INTO the venv instead of hardlinking them from uv's
     # global cache — the installed folder must not depend on anything outside its own wall.
     if manifest.deps is not None:
-        # v6 "thin": build the venv from pip dependency pins (ttnn / tt-metal-models, listed in
+        # v6 "thin": build the venv from pip dependency pins (stock ttnn, listed in
         # requirements) + a separate empty-target vLLM build + bundled wheels (the vllm-tt-plugin and
         # the model's generic_op wheel) installed by path. No embedded platform wheels, no metal tree.
         # (SFPI is an external box dep, not installed here.) The order is load-bearing — see below.
@@ -625,8 +625,7 @@ def render_install_sh(manifest: Manifest) -> str:
             '${TT_MODEL_CONSTRAINTS_ARGS[@]+"${TT_MODEL_CONSTRAINTS_ARGS[@]}"}'
         )
         steps: List[str] = []
-        # (1) Engine + models FIRST: ttnn (bundles the tt-metal runtime) and, once published,
-        # tt-metal-models. This establishes torch + numpy<2 in the venv before vLLM's deps resolve.
+        # (1) Engine FIRST: ttnn (bundles the tt-metal runtime). This establishes torch + numpy<2 in the venv before vLLM's deps resolve.
         # Install qualified model-library wheels by path in the same transaction as their declared
         # requirements so an index artifact with the same version cannot replace the tested bytes.
         req_find_links = f'--find-links "$HERE/{d.wheels_dir}" ' if d.wheels_dir else ""
@@ -686,7 +685,7 @@ def render_install_sh(manifest: Manifest) -> str:
         for stmt in d.verify:
             steps.append(f'{verify_pp}"$VENV/bin/python" -c {shlex.quote(stmt)}')
         install = "\n".join(steps)
-        deps_note = "v6 thin: ttnn/tt-metal-models (index) + empty-target vLLM + plugin/ops wheels (by path)"
+        deps_note = "v6 thin: ttnn (index) + empty-target vLLM + plugin/ops wheels (by path)"
     else:
         b = manifest.bundled
         pyver = (b.python if b and b.python else "3.12")
@@ -953,7 +952,7 @@ export MODEL_WEIGHTS_DIR="$resolved_hf_model"
         # quotes cleanly — one argv token when this string is spliced into the CMD=() array below.
         serving_args.extend(["--additional-config", json.dumps({"tt": tt_cfg})])
     # PYTHONPATH: a v5 fat bundle embeds the modified metal tree at metal/; a v6 thin bundle gets
-    # tt_transformers/TTTv2 from the installed wheels and only needs its own model.py on the path
+    # tt_transformers from the installed wheels and only needs its own model.py on the path
     # (bundle root, or deps.model_dir). This is the one serve-time difference between the regimes.
     if manifest.deps is not None:
         md = (manifest.deps.model_dir or ".").strip("/")
@@ -1343,7 +1342,7 @@ def stage_thin_package(
 ) -> Manifest:
     """Materialize a v6 "thin" bundle (issue #29) and return its manifest.
 
-    Ships: ``model.py`` (the runner), a ``requirements.txt`` of index pins (ttnn / tt-metal-models),
+    Ships: ``model.py`` (the runner), a ``requirements.txt`` of index pins (stock ttnn),
     the ``vllm_metadata.json`` (EXTRA_MODELS_DIR contract), generated ``install.sh``/``run.sh``, and
     — in ``wheels/`` — the **bundled wheels installed by path**: the ``vllm-tt-plugin``
     (``--plugin-wheel``, the vLLM integration) and any ``generic_op`` custom-op wheels
@@ -1357,7 +1356,7 @@ def stage_thin_package(
     author bundles a pinned copy. Pass ``vllm_wheel`` to ship a prebuilt empty-target wheel (stock
     vLLM built empty) for a hermetic install instead of building from source. ``with_vllm=False``
     packages a non-vLLM model (no vLLM step). NO embedded ttnn wheel, NO metal tree —
-    ttnn/tt-metal-models resolve from the index at install. Weights stay a pointer.
+    ttnn resolves from the index at install. Weights stay a pointer.
 
     ``kind="vllm"`` (the default) is everything above. ``kind="tt-dit-server"`` packages a model
     with no tokens/KV-cache/continuous batching instead: no ``vllm_metadata.json``, no
@@ -1458,7 +1457,7 @@ def stage_thin_package(
 
     # Bundled wheels -> wheels/, installed BY PATH: the vllm-tt-plugin (the vLLM integration — we
     # ship no custom vLLM fork), then any generic_op custom-op wheels. These are the things not on a
-    # pinnable index; ttnn/tt-metal-models still come from requirements.txt.
+    # pinnable index; ttnn still comes from requirements.txt.
     deps_wheels: List[str] = []
     ordered = [w for w in (plugin_wheel, *(extra_wheels or [])) if w is not None]
     if ordered:

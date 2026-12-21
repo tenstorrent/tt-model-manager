@@ -752,7 +752,7 @@ def package_thin(
         None, "--app", help='"module:attribute" ASGI target run.sh serves with uvicorn. '
         'Required for --kind tt-dit-server; not used by --kind vllm.'),
     requirements: Optional[str] = typer.Option(
-        None, "--requirements", help="requirements.txt of pip pins (ttnn/TTTv2/models wheel). "
+        None, "--requirements", help="requirements.txt of pip pins (stock ttnn and the model's deps). "
         "Omitted => a #29 template with TODO pins for the not-yet-published wheels."),
     constraints: Optional[str] = typer.Option(
         None, "--constraints", help="Optional fully resolved constraints file applied to every "
@@ -840,7 +840,7 @@ def package_thin(
         "(the catalog is a public index); use --public alone to make the repo public but NOT listed."),
 ) -> None:
     """Package a v6 THIN bundle (issue #29): ship ``model.py`` + pip
-    dependency pins (ttnn / TTTv2 / models wheel) + optional ``generic_op`` wheels. The per-model
+    dependency pins (stock ttnn) + optional ``generic_op`` wheels. The per-model
     venv is built from those pins at install — NOT from an embedded ttnn wheel or a metal tree.
     Weights stay a pointer; SFPI is an external box dep.
     """

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
 """Tests for v6 "thin" bundles (issue #29): the per-model venv is built from pip dependency pins
-(ttnn / TTTv2 / models wheel) + optional generic_op wheels, not from embedded platform wheels.
+(stock ttnn) + optional generic_op wheels, not from embedded platform wheels.
 No hardware, no network — staging + rendering + compat rules only.
 """
 
@@ -151,7 +151,7 @@ def test_thin_install_sh_builds_venv_from_pins(tmp_path):
     assert 'UV_PYTHON_BIN_DIR="$HERE/.python/bin"' in inst
     assert 'UV_CACHE_DIR="$HERE/.uv-cache"' in inst
     assert "-r \"$HERE/requirements.txt\"" in inst   # installs from the pins
-    assert "--no-index" not in inst                  # thin pulls ttnn/TTTv2 from the index
+    assert "--no-index" not in inst                  # thin pulls ttnn from the index
     assert "wheels/" not in inst                     # no embedded platform wheels
 
 

@@ -176,7 +176,7 @@ and firmware):
   | engine | stock `ttnn` from PyPI | ship a forked or custom-built `ttnn` |
   | custom kernels | a `generic_op` wheel (`--ops-wheel`) | compile kernels into `ttnn` |
   | tooling | tt-transformers, **tooling only** | contribute the model *into* tt-transformers |
-  | model code | inside the bundle (`--extra-code`) | pin a whole-`models/`-tree wheel (e.g. `tt-metal-models`) to run one model |
+  | model code | inside the bundle (`--extra-code`) | pin a whole-`models/`-tree wheel to run one model |
   | dependency safety | `--constraints`, fully resolved | rely on index order; index options in `requirements.txt` |
   | capabilities | `--tool-parser` / `--reasoning-parser` | leave them unset |
 
