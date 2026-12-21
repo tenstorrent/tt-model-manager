@@ -4,9 +4,6 @@
 """Tests for v6 "thin" bundles (issue #29): the per-model venv is built from pip dependency pins
 (ttnn / TTTv2 / models wheel) + optional generic_op wheels, not from embedded platform wheels.
 No hardware, no network — staging + rendering + compat rules only.
-
-DRAFT: this reflects the #29 plan; the bundle becomes fully installable once TTTv2 and the models
-wheel are published so requirements can pin real versions.
 """
 
 import json
@@ -517,14 +514,12 @@ def _plain(text: str) -> str:
     return " ".join(text.replace("│", " ").replace("─", " ").split())
 
 
-def test_cli_package_thin_is_marked_beta_and_unsupported(tmp_path):
-    # v6 thin is a draft format: the CLI must say so both in `--help` (so it is visible before
-    # anyone runs it) and on every run (so a staged bundle is never mistaken for supported output).
+def test_cli_package_thin_is_not_marked_beta_or_unsupported(tmp_path):
     top = _plain(_runner.invoke(cli.app, ["--help"]).output)
-    assert "BETA" in top.split("package-thin", 1)[1][:120]
+    assert "BETA" not in top.upper()
 
-    cmd_help = _plain(_runner.invoke(cli.app, ["package-thin", "--help"]).output)
-    assert "BETA" in cmd_help and "NOT SUPPORTED" in cmd_help.upper()
+    cmd_help = _plain(_runner.invoke(cli.app, ["package-thin", "--help"]).output).upper()
+    assert "BETA" not in cmd_help and "NOT SUPPORTED" not in cmd_help
 
     model_py = tmp_path / "model.py"
     model_py.write_text("class C: pass\n")
@@ -534,7 +529,5 @@ def test_cli_package_thin_is_marked_beta_and_unsupported(tmp_path):
         "--out", str(tmp_path / "staged"),
     ])
     assert res.exit_code == 0, res.output
-    assert "package-thin is BETA and not supported" in _plain(res.output)
-    # It points at the v5.1 container path, not the legacy v5 fat bundle.
-    assert "tt-model package --container" in _plain(res.output)
-    assert "v5 self-contained" not in _plain(res.output)
+    out = _plain(res.output).upper()
+    assert "BETA" not in out and "NOT SUPPORTED" not in out

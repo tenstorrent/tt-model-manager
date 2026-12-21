@@ -1369,11 +1369,6 @@ def stage_thin_package(
     author-supplied version of one of them wins, a missing one is appended.
 
     ``pipeline_tag`` (the Hub task) is recorded in ``deps.card``; omitted, it is the kind's default.
-
-    NOTE (draft): reflects the #29 plan; fully functional once tt-metal-models publishes so the
-    ttnn/tt-metal-models pins are real. This applies to BOTH kinds equally — kind="tt-dit-server"
-    unblocks the non-vLLM SERVING mechanism, not the underlying ttnn/tt-metal-models wheel
-    publish this whole schema is still waiting on.
     """
     if kind not in THIN_KINDS:
         raise ValueError(f'kind={kind!r} is not supported; use one of {THIN_KINDS}.')
