@@ -26,8 +26,30 @@ See [Package formats](#package-formats) for the two formats and the full prerequ
 
 ## Install
 
-`tt-model` needs Python 3.10 or newer. It is not on the Python Package Index (PyPI). Install it
-from a clone:
+**Use the Tenstorrent CLI (`tt`).** This is the preferred way to install `tt-model`:
+
+```bash
+uv tool install tenstorrent
+tt update
+```
+
+`tt update` installs `tt-model` from a pinned commit of this repo. It also installs the system
+software for the card (driver, firmware tools, HugePages) and asks for `sudo`. See the
+[Tenstorrent CLI README](https://github.com/tenstorrent/tt-cli#readme).
+
+`tt` keeps `tt-model` in its own tool folder and calls it for you. Run the `tt` command in
+place of the `tt-model` command:
+
+| With the Tenstorrent CLI | Direct |
+|---|---|
+| `tt model <command>` | `tt-model <command>` |
+| `tt serve <org>/<model>` | `tt-model serve <org>/<model>` |
+
+The full mapping is in the Tenstorrent CLI's
+[DEVELOPERS.md](https://github.com/tenstorrent/tt-cli/blob/main/docs/DEVELOPERS.md).
+
+**Install from a clone only to develop `tt-model` itself.** `tt-model` is not on the Python
+Package Index (PyPI). It needs Python 3.10 or newer:
 
 ```bash
 git clone https://github.com/tenstorrent/tt-model-manager && cd tt-model-manager
@@ -35,19 +57,20 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e .
 ```
 
-If you use the [Tenstorrent CLI](https://github.com/tenstorrent/tt-cli) (`tt`), `tt update`
-installs `tt-model` for you from a pinned commit of this repo. `tt-model` does not need `tt`.
+See [Development setup](CONTRIBUTING.md#development-setup). A clone install does not need `tt`.
 
 ## Quickstart
 
 ```bash
-tt-model login                       # log in to Hugging Face
-tt-model search gemma                # find published bundles
-tt-model serve <org>/<model>         # pull and install if needed, then start the server
-tt-model check "hello"               # send the running model a test request
+tt model login                       # log in to Hugging Face
+tt model search gemma                # find published bundles
+tt serve <org>/<model>               # pull and install if needed, then start the server
+tt model check "hello"               # send the running model a test request
 ```
 
 The first `serve` of a model can take several minutes.
+
+The rest of the docs write commands as `tt-model <command>`.
 
 ## Package formats
 

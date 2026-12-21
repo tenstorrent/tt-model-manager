@@ -69,12 +69,9 @@ hides the same kernels inside a ~90 MB `ttnn` and declares no custom surface at 
 - A Tenstorrent card with firmware and driver installed (`/dev/tenstorrent/*` present).
 - SFPI (the SFPU programming interface compiler), an externally managed host dependency. See
   [thin_packages.md](thin_packages.md#host-prerequisites).
-- `tt-model` installed. It is **not on PyPI**; install it from a clone:
-  ```bash
-  git clone https://github.com/tenstorrent/tt-model-manager && cd tt-model-manager
-  python -m venv .venv && source .venv/bin/activate
-  pip install -e .
-  ```
+- `tt-model` installed. Use the Tenstorrent CLI (`tt`): `uv tool install tenstorrent`, then
+  `tt update`. With it, run `tt model <command>` and `tt serve` in place of
+  `tt-model <command>`. Install from a clone only to develop `tt-model` itself.
   There is nothing else to provision on the host. Each bundle builds its **own** per-model venv
   from what it pins, so any `ttnn` or vLLM on the host is not required and is not touched. See
   the [README](../README.md#install).
