@@ -1090,9 +1090,6 @@ def package_thin(
         console.note(f"no task recorded: --kind {kind} has no default; pass --pipeline-tag "
                      "(e.g. text-to-image) so the Hub and tools know what the model does.",
                      marker="!", style="warning")
-    if requirements is None:
-        console.note("requirements.txt has TODO pins for TTTv2 + the models wheel (issue #29 M0) — "
-                     "edit them once those wheels publish.", marker="!", style="warning")
     if manifest.thin_profiles:
         default_name = manifest.default_thin_profile()
         console.note("serve profiles: " + ", ".join(
