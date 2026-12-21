@@ -234,7 +234,7 @@ def test_the_weight_cache_source_is_created_before_run(tmp_path):
 
 def test_the_port_is_published_from_the_profile():
     argv = _run_argv(_wire())
-    assert argv[argv.index("--publish") + 1] == "8000:8000"
+    assert argv[argv.index("--publish") + 1] == "127.0.0.1:8000:8000"
 
 
 def test_the_container_is_named_per_model_and_profile():
@@ -1023,7 +1023,7 @@ def test_compose_run_defaults_to_20000_when_the_profile_names_no_port():
     argv = container.compose_run(m, profile, ["srv"], {},
                                  hf_home_dir=Path("/hf"), cache_dir=Path("/c"),
                                  weight_cache_dir=Path("/w"), include_hf_token=False)
-    assert argv[argv.index("--publish") + 1] == "20000:20000"
+    assert argv[argv.index("--publish") + 1] == "127.0.0.1:20000:20000"
 
 
 # ------------------------------------------------------- rootless host preflight

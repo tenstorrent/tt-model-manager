@@ -48,6 +48,9 @@ instances:
 | `port` | host port, or `auto` (default, from 20000 up) |
 | `args` | extra server arguments, as for `tt-model serve` |
 
+Every instance is published on this machine only, as `tt-model serve` does;
+`deploy up --bind 0.0.0.0` opens them all to the network (the servers have no authentication).
+
 More examples: [examples/deploy/](../examples/deploy).
 
 ## Example: 64 users of GPT-OSS-20B on a QuietBox 2

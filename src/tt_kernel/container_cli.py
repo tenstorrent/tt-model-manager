@@ -1059,7 +1059,8 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
                     no_weights: bool = False,
                     detach: bool = False,
                     device_id: Optional[str] = None,
-                    instance: Optional[str] = None) -> None:
+                    instance: Optional[str] = None,
+                    bind: str = container.LOOPBACK) -> None:
     """Run one serve profile, and (unless ``detach``) watch it boot.
 
     The boot is shown as a checklist of its landmarks -- device opened, weights loaded, KV
@@ -1079,6 +1080,8 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
     concurrent serves cannot pick the same one) rather than the whole board — the whole
     board is what let one model's container hang a second, unrelated model forever. Pass
     ``device_id`` (comma-separated chip indices) to pin specific ones instead of auto-picking.
+
+    ``bind`` is the host address the ports are published on (see ``check_bind``).
     """
     del follow  # the old opt-in; kept so callers written against it still work
     spec = manifest.container
@@ -1101,6 +1104,8 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
                 "only the server inside the container, while docker still publishes the "
                 "manifest's port — the endpoint would be unreachable."
             )
+    bind = check_bind(bind, print_only=print_only)
+    publish_on = container.publish_addresses(bind, gateway=container.bridge_gateway())
 
     try:
         profile = spec.resolve_profile(profile_name)
@@ -1240,7 +1245,8 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
                 preview_ids = None
         run_argv = container.compose_run(manifest, profile, argv, env, detach=False,
                                          device_ids=preview_ids,
-                                         rootless=container.docker_is_rootless())
+                                         rootless=container.docker_is_rootless(),
+                                         publish_on=publish_on)
         # shlex.join, not " ".join: the argv carries tokens a shell would take apart --
         # chiefly the JSON of --additional-config / --tt-config and anything the author put
         # in serve.args, e.g. --override-generation-config '{"temperature": 0.6}'. Joined
@@ -1309,7 +1315,7 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
             run_argv = container.compose_run(manifest, profile, argv, env, detach=True,
                                              device_ids=ids,
                                              rootless=container.docker_is_rootless(),
-                                             instance=instance)
+                                             instance=instance, publish_on=publish_on)
             try:
                 container.run_checked(run_argv)
             except container.ContainerError:
@@ -1335,9 +1341,12 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
                     view.done()
                 view.clear()
 
+    exposure = _exposure(bind)
     if detach:
         console.note(f"endpoint (once ready):  {endpoint}", marker="→")
         console.note(f"follow the boot:        tt-model logs {what} -f", marker="→")
+        if exposure:
+            console.note(f"published on {exposure}", marker="!", style="warning")
         return
 
     assert result is not None
@@ -1350,7 +1359,39 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
     card_rows = getattr(launcher, "card_rows", None)
     console.console.print(_ready_card(name, endpoint, what,
                                       card_rows(manifest, profile) if card_rows else None,
-                                      openai_compatible=launcher.OPENAI_COMPATIBLE))
+                                      openai_compatible=launcher.OPENAI_COMPATIBLE,
+                                      exposure=exposure))
+
+
+def check_bind(bind: str, *, print_only: bool) -> str:
+    """``--bind``, normalized. Checked before anything is downloaded: docker refuses an
+    address this host does not have only at ``docker run``."""
+    import ipaddress
+
+    try:
+        bind = str(ipaddress.ip_address(container.LOOPBACK if bind == "localhost" else bind))
+    except ValueError:
+        raise ContainerCliError(
+            f"--bind {bind}: not an IP address. Use 127.0.0.1 (this machine, the default), "
+            "0.0.0.0 (every interface) or one of this machine's addresses."
+        ) from None
+    if not (print_only or bind in container.ALL_INTERFACES or container.is_local_address(bind)):
+        raise ContainerCliError(
+            f"--bind {bind}: this machine has no such address, so docker cannot publish on it. "
+            "Use 127.0.0.1, 0.0.0.0, or an address `ip -brief address` lists."
+        )
+    return bind
+
+
+def _exposure(bind: str) -> Optional[str]:
+    """Who besides this machine can reach the server, or None when nobody can."""
+    import ipaddress
+
+    if bind in container.ALL_INTERFACES:
+        return "every network interface, no authentication"
+    if ipaddress.ip_address(bind).is_loopback:
+        return None
+    return f"this machine and {bind}, no authentication"
 
 
 def _host_summary(reqs) -> Optional[str]:
@@ -1382,12 +1423,13 @@ def _feed(tracker: BootTracker, view):
 
 
 def _ready_card(name: str, endpoint: str, target: str, rows=None, *,
-                openai_compatible: bool = True):
-    """The end-of-boot card: where the server is and what to do next.
+                openai_compatible: bool = True, exposure: Optional[str] = None):
+    """The end-of-boot card: where the server is, who can reach it, and what to do next.
 
     ``rows`` replaces the one-server rows for a package that serves several (a co-host
     group: one row per member, then its status endpoint). A non-chat kind has no
-    ``/v1/chat/completions``, so it gets its health route and model card, not a chat prompt."""
+    ``/v1/chat/completions``, so it gets its health route and model card, not a chat prompt.
+    ``exposure`` is ``_exposure()``'s answer: None for a server only this machine reaches."""
     if not rows:
         rows = [
             ("endpoint", endpoint),
@@ -1404,9 +1446,11 @@ def _ready_card(name: str, endpoint: str, target: str, rows=None, *,
             # served by its own `name`, which is not a repo id.
             if "/" in target:
                 rows.append(("routes", f"https://huggingface.co/{target}"))
+    access = f"[warning]{exposure}[/warning]" if exposure else \
+        "this machine only · --bind 0.0.0.0 opens it to the network"
     return console.ready_panel(
         name,
-        rows,
+        [*rows, ("access", access)],
         footer_lines=[f"[muted]tt-model logs {target} -f   ·   tt-model stop {target}[/muted]"],
     )
 

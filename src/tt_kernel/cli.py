@@ -1580,6 +1580,14 @@ def login(
         raise _err("Login did not produce a valid identity.")
 
 
+BIND_HELP = (
+    "For a container package: the host address its port is published on. The default, "
+    "127.0.0.1, is this machine only (containers on it still reach it as host.docker.internal). "
+    "0.0.0.0 opens it on every interface, to anyone who can reach this machine: the server "
+    "has no authentication."
+)
+
+
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True}, rich_help_panel="Run a model")
 def serve(
     ctx: typer.Context,
@@ -1628,6 +1636,9 @@ def serve(
         "(comma-separated, e.g. '0,1') instead of auto-picking free ones. The count must "
         "match what the profile needs."
     ),
+    bind: str = typer.Option(
+        container.LOOPBACK, "--bind", envvar="TT_MODEL_BIND", metavar="ADDR", help=BIND_HELP,
+    ),
     refresh: bool = typer.Option(
         False, "--refresh", help="Before serving an already-installed package, re-pull it if "
         "the Hub has a newer revision (so a republished source isn't served with stale launch "
@@ -1670,6 +1681,7 @@ def serve(
         if remote is not None and remote.is_container:
             resolved = hub.latest_revision(repo_id, revision, timeout=None)
             try:
+                container_cli.check_bind(bind, print_only=print_only)  # a bad --bind, before the pull
                 if not print_only:
                     # BEFORE the pull, not just before the run: this auto-pull fetches the
                     # image and (unless --no-weights) the weights, so a full board would
@@ -1705,7 +1717,7 @@ def serve(
                 cmani, profile_name=profile, print_only=print_only, follow=follow,
                 extra_args=extra_args, source=src, port=port, target=repo_id,
                 local_only=local_only, no_weights=no_weights, detach=detach,
-                device_id=device_id, instance=name,
+                device_id=device_id, instance=name, bind=bind,
             )
         except container_cli.ContainerCliError as e:
             if e.diagnosis is not None:
@@ -1749,6 +1761,9 @@ def serve(
         console.note(f"{' and '.join(ignored)} {'applies' if one else 'apply'} only to container "
                      f"packages; {repo_id} is a v5/v6 bundle with one launch config, so "
                      f"{'it was' if one else 'they were'} ignored", marker="•")
+    if bind not in (container.LOOPBACK, "localhost"):
+        console.note(f"--bind applies only to container packages; {repo_id} is a v5/v6 bundle, "
+                     "whose server listens where vLLM's own --host says", marker="•")
 
     # An already-installed bundle serves from its own venv. The host toolchain (ttnn/vLLM versions)
     # is irrelevant — the bundle ships/builds its own — so nothing about the host is checked.
@@ -3093,6 +3108,10 @@ def deploy_up(
     keep_going: bool = typer.Option(False, "--keep-going", help="Keep the instances that came up "
                                     "when another fails, stop the failed ones, exit 1 "
                                     "(default: stop them all)."),
+    bind: str = typer.Option(container.LOOPBACK, "--bind", envvar="TT_MODEL_BIND", metavar="ADDR",
+                             help="The host address every instance's port is published on. "
+                             "Default 127.0.0.1, this machine only; 0.0.0.0 opens them on every "
+                             "interface (no authentication)."),
 ) -> None:
     """Start every instance of a deployment, each on its own chips and port, and wait for all."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -3100,6 +3119,10 @@ def deploy_up(
     from . import container_cli
     from .launchers import launcher_for
 
+    try:
+        bind = container_cli.check_bind(bind, print_only=print_only)
+    except container_cli.ContainerCliError as e:
+        raise _err(str(e))
     dep, placements = _deploy_plan(file)
     _plan_table(placements)
     if print_only:
@@ -3113,7 +3136,7 @@ def deploy_up(
             try:
                 container_cli.serve_container(
                     p.manifest, profile_name=p.profile, port=p.port, device_id=",".join(map(str, p.chips)),
-                    instance=p.instance.name, detach=True, target=p.instance.model,
+                    instance=p.instance.name, detach=True, target=p.instance.model, bind=bind,
                     extra_args=p.instance.args, source=Path(p.instance.model).parent
                     if Path(p.instance.model).is_file() else container_cli.pull_dir(p.instance.model))
             except Exception as e:  # noqa: BLE001 - whatever stopped it, the rest is rolled back or kept
