@@ -34,7 +34,7 @@ tt update
 ```
 
 `tt update` installs `tt-model` from a pinned commit of this repo. It also installs the system
-software for the card (driver, firmware tools, HugePages) and asks for `sudo`. See the
+software for the card (driver, firmware tools, HugePages, SFPI) and asks for `sudo`. See the
 [Tenstorrent CLI README](https://github.com/tenstorrent/tt-cli#readme).
 
 `tt` keeps `tt-model` in its own tool folder and calls it for you. Run the `tt` command in
