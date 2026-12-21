@@ -1,21 +1,20 @@
 # `tt-model`
 
-> ⚠️ **Experimental. No support, no guarantees.** `tt-model` is an early, experimental
-> project. Nothing here is officially supported, and Tenstorrent makes no claim of
-> correctness, stability, or fitness for any purpose. APIs, the bundle format, and behavior
-> may change or break at any time without notice. Use it at your own risk.
+`tt-model` packages a model that runs on Tenstorrent hardware, publishes it to the Hugging Face
+(HF) Hub, and serves it on another host with one command.
 
-`tt-model` publishes and pulls **self-contained model bundles** over the Hugging Face (HF) Hub
-and serves them on Tenstorrent hardware through the
-[Tenstorrent vLLM plugin](https://github.com/tenstorrent/vllm-tt-plugin), an OpenAI-compatible
-server. Every bundle ships or builds its **own** serving stack in a per-model virtual
-environment (venv) or container image, so the host needs only a Tenstorrent PCIe card and its
-firmware. A bundle does not contain model weights. It records the weights' HF repo and fetches
-them on pull or on first serve.
+A published package is called a **bundle**. A bundle is an HF model repo that carries or pins its
+own serving stack. The host does not need TT-Metalium™ or vLLM installed. A bundle does not
+contain model weights. It records the HF repo of the weights, and `tt-model` downloads them on
+`pull --with-weights` or on the first `serve`.
+
+Most bundles serve an OpenAI-compatible API through vLLM and the
+[Tenstorrent vLLM plugin](https://github.com/tenstorrent/vllm-tt-plugin).
 
 ## Install
 
-`tt-model` is a normal Python package. It is not on PyPI, so install it from a clone:
+`tt-model` needs Python 3.10 or newer. It is not on the Python Package Index (PyPI). Install it
+from a clone:
 
 ```bash
 git clone https://github.com/tenstorrent/tt-model-manager && cd tt-model-manager
@@ -23,87 +22,85 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e .
 ```
 
-There is nothing else to provision on the host. Any `ttnn` or vLLM already installed on the host
-is not required and is not touched.
+If you use the [Tenstorrent CLI](https://github.com/tenstorrent/tt-cli) (`tt`), `tt update`
+installs `tt-model` for you from a pinned commit of this repo. `tt-model` does not need `tt`.
+
+What a host needs to serve a bundle depends on the bundle format. See
+[Package formats](#package-formats).
 
 ## Quickstart
 
 ```bash
-tt-model login                       # reuses huggingface_hub's token store
-tt-model search gemma                # discover published bundles
-tt-model serve <org>/<model>         # pull and install if needed, then launch the OpenAI server
-tt-model check "hello"                # send the running model a request that suits it
+tt-model login                       # log in to Hugging Face
+tt-model search gemma                # find published bundles
+tt-model serve <org>/<model>         # pull and install if needed, then start the server
+tt-model check "hello"               # send the running model a test request
 ```
 
-New here? There is a copy-paste, end-to-end recipe per package format:
-[docs/E2E_RECIPE_V5.1.md](docs/E2E_RECIPE_V5.1.md) for a v5.1 container package (the
-supported path) and [docs/E2E_RECIPE_V6.md](docs/E2E_RECIPE_V6.md) for a v6 thin bundle. Both
-walk through the same five steps in order:
-
-1. Package a model you have brought up.
-2. Push the bundle to the HF Hub.
-3. Pull it on a consumer host.
-4. Serve it.
-5. Verify it answers.
+The first `serve` of a model can take several minutes.
 
 ## Package formats
 
-A bundle is an HF **model** repo that carries or pins the whole serving stack. There are two
-kinds. Both are served with the same `tt-model serve` command.
+There are two formats. `tt-model pull` and `tt-model serve` work the same way for both.
 
-- **v5.1 container**. Ships the whole platform as an Open Container Initiative (OCI) image. The
-  consumer needs Docker and a Tenstorrent PCIe card. Authored from a single `tt-model.yaml` with
-  `tt-model package --container`.
-  Reference: [docs/container_packages.md](docs/container_packages.md).
-- **v6 thin** (**beta, unsupported**). Builds the venv from pip pins (stock `ttnn`) plus bundled
-  wheels; the model's own code ships in the bundle. Author it with `tt-model package-thin`, following
-  the canonical shape in [docs/E2E_RECIPE_V6.md](docs/E2E_RECIPE_V6.md#the-canonical-shape).
-  Reference: [docs/thin_packages.md](docs/thin_packages.md).
+| | v5.1 container | v6 thin |
+|---|---|---|
+| What the bundle ships | The whole platform as an Open Container Initiative (OCI) image | The model code, pip pins, and a few wheels |
+| Where the platform is built | On the author's host, at `package` time | On the consumer's host, at `pull` or the first `serve`, in a virtual environment (venv) inside the install folder |
+| What the consumer needs | Docker and a Tenstorrent card | A Tenstorrent card, its firmware and driver, and SFPI, a compiler toolchain installed on the host (see [host prerequisites](docs/thin_packages.md#host-prerequisites)) |
+| Author it with | `tt-model package --container tt-model.yaml`, then `tt-model push` | `tt-model package-thin` |
+| Step-by-step recipe | [docs/E2E_RECIPE_V5.1.md](docs/E2E_RECIPE_V5.1.md) | [docs/E2E_RECIPE_V6.md](docs/E2E_RECIPE_V6.md) |
+| Reference | [docs/container_packages.md](docs/container_packages.md) | [docs/thin_packages.md](docs/thin_packages.md) |
 
-`tt-model` refuses bundles published with an older schema. Re-publish them with a current `tt-model`.
+Each recipe lists the full prerequisites and goes from a working model to a served bundle:
+package, push, pull, serve, verify.
+
+`tt-model` reads bundle schema versions `5`, `5.1`, and `6`. Schema `5` is an older format that
+embeds the platform wheels. `tt-model` refuses any other version. Publish the bundle again with
+a current `tt-model`.
 
 ## Documentation
 
 | Page | What it covers |
 |---|---|
-| [docs/E2E_RECIPE_V5.1.md](docs/E2E_RECIPE_V5.1.md) | Step-by-step for a v5.1 container package: bring-up, `tt-model.yaml`, package, push, pull, serve, verify, with troubleshooting |
-| [docs/E2E_RECIPE_V6.md](docs/E2E_RECIPE_V6.md) | Step-by-step for a v6 thin bundle: bring-up, package-thin, push, pull, serve, verify, with troubleshooting |
-| [docs/cli.md](docs/cli.md) | Every `tt-model` command with its common flags |
-| [docs/publishing.md](docs/publishing.md) | push vs. public vs. publish, the community catalog, how compatibility is checked |
-| [docs/container_packages.md](docs/container_packages.md) | v5.1 container packages: `tt-model.yaml`, serving, how the container runs, and design notes |
-| [docs/thin_packages.md](docs/thin_packages.md) | v6 thin bundles: design and `deps` schema |
-| [docs/multi_host_mesh.md](docs/multi_host_mesh.md) | Multi-host (cross-box) mesh design note (issue #87) |
-| [docs/multi_variant_repos.md](docs/multi_variant_repos.md) | Proposed design: one repo carrying several bundle formats (for example v5.1 and v6) |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, testing, PR process |
-| [AGENTS.md](AGENTS.md) | Design invariants and workflow notes for maintainers and coding agents |
+| [docs/cli.md](docs/cli.md) | Every `tt-model` command and its common flags |
+| [docs/E2E_RECIPE_V5.1.md](docs/E2E_RECIPE_V5.1.md) | Recipe for a v5.1 container package, with troubleshooting |
+| [docs/E2E_RECIPE_V6.md](docs/E2E_RECIPE_V6.md) | Recipe for a v6 thin bundle, with troubleshooting |
+| [docs/container_packages.md](docs/container_packages.md) | v5.1 container packages: `tt-model.yaml`, serving, and design |
+| [docs/thin_packages.md](docs/thin_packages.md) | v6 thin bundles: design and the `deps` schema |
+| [docs/publishing.md](docs/publishing.md) | Push, visibility, the community catalog, and the compatibility check |
+| [docs/multi_model.md](docs/multi_model.md) | Several models on one host, each on its own chips |
+| [docs/cohost.md](docs/cohost.md) | Several models on the same chips |
+| [docs/multi_host_mesh.md](docs/multi_host_mesh.md) | Design note: a mesh that spans hosts |
+| [docs/multi_variant_repos.md](docs/multi_variant_repos.md) | Proposed design: one repo that carries several bundle formats |
+| [docs/release-branches.md](docs/release-branches.md), [docs/beta-releases.md](docs/beta-releases.md) | How `tt-model` releases are cut |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, testing, and the pull request process |
+| [AGENTS.md](AGENTS.md) | Design invariants and workflow rules for maintainers and coding agents |
 
 ## Development
 
-The offline test suite needs no Tenstorrent card, `ttnn`, vLLM, or Hugging Face token. With
-[`uv`](https://docs.astral.sh/uv/), use the checked-in lockfile:
+The offline test suite needs no Tenstorrent card, `ttnn`, vLLM, or HF token. With
+[`uv`](https://docs.astral.sh/uv/):
 
 ```bash
 uv sync --locked --extra test
 uv run --locked --extra test pytest
 ```
 
-For the plain `venv` and pip path, see [Development setup](CONTRIBUTING.md#development-setup).
+For the `venv` and pip setup, see [Development setup](CONTRIBUTING.md#development-setup).
 
 ## Related tooling
 
-If you are still bringing a model up on TT-Metalium™ before packaging it,
-[`tenstorrent/skills`](https://github.com/tenstorrent/skills) is a separate Claude Code and Codex
-plugin marketplace for TT-Metalium bring-up, review, and debugging. `tt-model` packages,
-publishes, and serves models that already work.
+`tt-model` packages and serves models that already work. To bring a model up on TT-Metalium
+first, see [`tenstorrent/skills`](https://github.com/tenstorrent/skills), a separate plugin
+marketplace for Claude Code and Codex.
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for reporting bugs,
-submitting pull requests, and coding standards. Pull requests are reviewed weekly.
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-Licensed under the **Apache License 2.0**. See [LICENSE](LICENSE), and
-[LICENSE_understanding.txt](LICENSE_understanding.txt) for how it applies to commercial use,
-modifications, and patent grants. This project follows the
+Apache License 2.0. See [LICENSE](LICENSE) and
+[LICENSE_understanding.txt](LICENSE_understanding.txt). This project follows the
 [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md).
