@@ -34,6 +34,7 @@ from typing import Dict, List, Optional
 from .manifest import (
     BundledPlatform,
     Capabilities,
+    CardSpec,
     Deps,
     Entrypoint,
     Manifest,
@@ -42,6 +43,8 @@ from .manifest import (
     Resources,
     THIN_KINDS,
     Vllm,
+    check_pipeline_tag,
+    thin_default_pipeline_tag,
     WEIGHTS_REVISION_ENV,
     WeightsRef,
     WheelArtifact,
@@ -1336,6 +1339,7 @@ def stage_thin_package(
     provenance: Optional[Path] = None,
     python_version: str = "3.12",
     tt_metal_version: str = "unknown",
+    pipeline_tag: Optional[str] = None,
 ) -> Manifest:
     """Materialize a v6 "thin" bundle (issue #29) and return its manifest.
 
@@ -1364,6 +1368,8 @@ def stage_thin_package(
     (fastapi/uvicorn/pydantic/pillow) is merged into ``requirements.txt`` here the same way: an
     author-supplied version of one of them wins, a missing one is appended.
 
+    ``pipeline_tag`` (the Hub task) is recorded in ``deps.card``; omitted, it is the kind's default.
+
     NOTE (draft): reflects the #29 plan; fully functional once tt-metal-models publishes so the
     ttnn/tt-metal-models pins are real. This applies to BOTH kinds equally — kind="tt-dit-server"
     unblocks the non-vLLM SERVING mechanism, not the underlying ttnn/tt-metal-models wheel
@@ -1371,6 +1377,7 @@ def stage_thin_package(
     """
     if kind not in THIN_KINDS:
         raise ValueError(f'kind={kind!r} is not supported; use one of {THIN_KINDS}.')
+    task = check_pipeline_tag(pipeline_tag) if pipeline_tag else thin_default_pipeline_tag(kind)
     if kind == "vllm":
         if vllm_metadata is None:
             raise ValueError('kind="vllm" requires vllm_metadata (main_class + arch).')
@@ -1536,6 +1543,7 @@ def stage_thin_package(
         verify=list(verify or []),
         kind=kind,
         app=app,
+        card=CardSpec(pipeline_tag=task) if task else None,
     )
     manifest = Manifest(
         schema_version="6",
