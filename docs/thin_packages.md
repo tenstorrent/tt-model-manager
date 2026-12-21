@@ -154,23 +154,35 @@ CONTAINER schema already scopes its own `kind` inside its own schema-specific bl
   `--no-deps`, then its `requirements/common.txt` under the vLLM overrides with `torch`, `numpy`
   and `transformers` held as installed. `run.sh` serves `vllm serve "$HF_MODEL" --omni` with the
   stage layout in `deps.omni`:
+  - `--vllm-version` must name the vLLM release that matches `--omni-version` (the same
+    major.minor; for the default `--omni-version 0.34.0`, pass `--vllm-version 0.34.0`). vLLM-Omni
+    patches vLLM internals, so under any other vLLM `install.sh` succeeds and the server dies at
+    startup. `package-thin` refuses a mismatch, including a `--vllm-wheel` whose version
+    disagrees, rather than defaulting to the `vllm` kind's vLLM.
   - `--omni-pipeline-class module.path.Class` passes `--custom-pipeline-args` for a diffusion
     model whose pipeline class ships in the bundle (usually under `--extra-code`). `--model-py`
     is optional for this kind.
   - `--omni-deploy-config file.yaml` stages the YAML under `omni/` and passes `--deploy-config`,
     for example the plugin's `tt_llm` pipeline for a text LLM. Stage settings (devices, batch
     size, model length, `additional_config`) belong there, so `run.sh` adds no `--max_num_seqs`,
-    `--block_size` or `--additional-config` for this kind.
-  - `--metadata`, or `--arch-name` with `--main-class`, is optional: pass it when a stage loads a
-    model registered through `EXTRA_MODELS_DIR`.
+    `--block_size` or `--additional-config` for this kind, and `package-thin` refuses
+    `--max-num-seqs`, `--block-size`, `--max-model-len`, `--trace-region-bytes` and
+    `--tt-config-json` rather than recording settings nothing reads.
+  - `--metadata`, or `--arch-name` with `--main-class`, registers the stage's model through
+    `EXTRA_MODELS_DIR`. An LLM stage such as `tt_llm` needs it: `run.sh` sets
+    `TT_VLLM_BUILTIN_MODELS=0`, so the plugin's built-in TT models are not registered.
 
-  `HF_MODEL` defaults to the weights repo; set it to a local checkpoint directory to serve that
-  instead. The model is served under the weights repo name (`--served-model-name`) either way, so
-  clients send the same `"model"`. vLLM-Omni's documented install leaves a few pins it does not use unmet on a numpy<2
-  environment (for example an optional guardrail's GUI OpenCV), so for this kind the final
+  `HF_MODEL` defaults to the weights repo, which `run.sh` resolves to its snapshot in the shared
+  HF cache (as for every v6 kind) and serves from that local path; set `HF_MODEL` to a local
+  checkpoint directory to serve that instead. The model is served under the weights repo name
+  (`--served-model-name`) either way, so clients send the same `"model"`.
+
+  vLLM-Omni's documented install leaves a few pins it does not use unmet on a numpy<2 environment
+  (for example an optional guardrail's GUI OpenCV), so for this kind the final
   `uv pip check` reports conflicts without failing the install. Pin the model's `transformers`,
   `diffusers` and `accelerate` to versions the `vllm-omni` release accepts: the install holds
-  `transformers` at what `requirements.txt` installed.
+  `transformers` at the version vLLM's own deps leave installed, which can be newer than the
+  `requirements.txt` pin.
 
 ```mermaid
 flowchart TB
@@ -213,7 +225,8 @@ tt-model package-thin me/moss-image --kind tt-dit-server --app moss_image_app:ap
 - `--pipeline-tag` sets it. An authored `--readme` that already has a `pipeline_tag:` is taken as
   the answer; a flag that contradicts it is refused, so the manifest and the card cannot disagree.
 - Omitted, it is the kind's default: `text-generation` for `vllm`. A `tt-dit-server` app has no
-  default (its API is the author's own), so `package-thin` warns that no task was recorded.
+  default (its API is the author's own), and neither has a `vllm-omni` bundle (its task depends on
+  its stages: image, speech, text, ...), so `package-thin` warns that no task was recorded.
 - The value must look like a Hub task id (lowercase words joined by hyphens); it is not checked
   against a fixed list, since the Hub adds tasks.
 - A bundle published before this field existed has no `deps.card`; readers treat that as

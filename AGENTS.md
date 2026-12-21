@@ -46,7 +46,8 @@ violates one of these is wrong even if tests pass:
      instead, for a model with no tokens, KV cache, or continuous batching, mirroring the
      same-named v5.1 CONTAINER kind (`launchers.TtDitServerLauncher`); `"vllm-omni"` installs
      vLLM and the plugin as `"vllm"` does plus vLLM-Omni (`deps.omni`), and serves
-     `vllm serve "$HF_MODEL" --omni` with a diffusion pipeline class and/or a deploy config. The model's code — and any
+     `vllm serve "$HF_MODEL" --omni` with a diffusion pipeline class and/or a deploy config (it
+     needs the `--vllm-version` matching its `--omni-version`). The model's code — and any
      hand-written **pure-Python** ops (composing stock `ttnn`, no new C++ op or forked build) —
      ships in `deps.extra_code_dir`, which rides in the bundle and goes on PYTHONPATH ahead of the
      runner; `deps.verify` holds install-time sanity checks (issue #127).

@@ -319,5 +319,7 @@ interpreter and the pinned deps) and the weights download.
 | serve: "Address already in use" | Another server holds the port. Use `tt-model serve <id> --port 8001`. |
 | Tool calling not working | The bundle must declare a tool parser; `run.sh` emits `--enable-auto-tool-choice --tool-call-parser <name>`. |
 | Nothing registers in vLLM | `vllm_metadata.json` must live in `vllm_models/<name>/` rather than the bundle root (the plugin scans children). |
+| `package-thin --kind vllm-omni`: "vllm-omni … needs the matching vLLM" | vLLM-Omni runs only on the vLLM release with its own major.minor, and the `--vllm-version` default is the `vllm` kind's. Pass `--vllm-version` matching `--omni-version` (e.g. `0.34.0`), and a `--vllm-wheel` of that version. See [docs/thin_packages.md](thin_packages.md). |
+| vllm-omni serve: an LLM stage (`tt_llm`) finds no TT model | `run.sh` sets `TT_VLLM_BUILTIN_MODELS=0`, so the plugin's built-in models are not registered. Stage with `--metadata` (or `--arch-name` with `--main-class`). |
 
 See [docs/thin_packages.md](thin_packages.md) for the design details and the `deps` schema.
