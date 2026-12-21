@@ -8,8 +8,21 @@ own serving stack. The host does not need TT-Metalium™ or vLLM installed. A bu
 contain model weights. It records the HF repo of the weights, and `tt-model` downloads them on
 `pull --with-weights` or on the first `serve`.
 
-Most bundles serve an OpenAI-compatible API through vLLM and the
-[Tenstorrent vLLM plugin](https://github.com/tenstorrent/vllm-tt-plugin).
+`tt-model` serves any AI workload that runs behind an HTTP server: large language models
+(LLMs), image and video generation, speech, and other modalities. An LLM bundle serves an
+OpenAI-compatible API through vLLM and the
+[Tenstorrent vLLM plugin](https://github.com/tenstorrent/vllm-tt-plugin). Other bundles run
+the model's own server.
+
+## Requirements
+
+Every host that serves a bundle needs a Tenstorrent PCIe card with its firmware and driver.
+Each bundle format also needs one more thing on the host:
+
+- A **v5.1 container** bundle needs **Docker**.
+- A **v6 thin** bundle needs **SFPI**, a compiler toolchain installed on the host.
+
+See [Package formats](#package-formats) for the two formats and the full prerequisites.
 
 ## Install
 
@@ -24,9 +37,6 @@ pip install -e .
 
 If you use the [Tenstorrent CLI](https://github.com/tenstorrent/tt-cli) (`tt`), `tt update`
 installs `tt-model` for you from a pinned commit of this repo. `tt-model` does not need `tt`.
-
-What a host needs to serve a bundle depends on the bundle format. See
-[Package formats](#package-formats).
 
 ## Quickstart
 
