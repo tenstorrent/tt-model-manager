@@ -2224,7 +2224,9 @@ def _refuse_a_hand_written_card(text: Optional[str], manifest: "Manifest", where
     """Refuse a container package whose README.md is not the card `package` generated."""
     from . import container_cli
 
-    generated = container_cli.card_is_generated(text, manifest, published=published)
+    reviewed = published and where.split("/", 1)[0].lower() == TT_ORG.lower()
+    generated = container_cli.card_is_generated(
+        text, manifest, published=published, reviewed=reviewed)
     if generated is None:
         console.note(
             "the model card cannot be checked against the generator: a tt-model that did "

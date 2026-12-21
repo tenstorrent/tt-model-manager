@@ -253,9 +253,42 @@ def test_publish_accepts_the_generated_card_after_tag_and_review_edits(monkeypat
     effects = _wire_hub(monkeypatch, _wire_with_digest())
     live = _reviewed(hub._attribution_block(**_REVIEW) + _BODY)
     monkeypatch.setattr(hub, "fetch_readme", lambda repo_id: live)
-    res = runner.invoke(cli.app, ["publish", "me/x"])
+    res = runner.invoke(cli.app, ["publish", "Tenstorrent/x"])
     assert res.exit_code == 0, res.output
-    assert effects == [("list", "me/x", True)]
+    assert effects == [("list", "Tenstorrent/x", True)]
+
+
+def test_publish_refuses_a_review_credit_outside_the_tenstorrent_org(monkeypatch):
+    effects = _wire_hub(monkeypatch, _wire_with_digest(), private=True)
+    live = _reviewed(hub._attribution_block(**_REVIEW) + _BODY)
+    monkeypatch.setattr(hub, "fetch_readme", lambda repo_id: live)
+    res = runner.invoke(cli.app, ["publish", "me/x"])
+    assert res.exit_code != 0
+    assert effects == []
+    assert "not the one `tt-model package --container`" in res.output
+
+
+def test_fetch_readme_keeps_the_download_bar_off_the_terminal(monkeypatch, tmp_path):
+    import contextlib
+
+    import huggingface_hub
+
+    bridged = []
+
+    @contextlib.contextmanager
+    def bridge(label):
+        bridged.append(label)
+        yield
+        bridged.append("closed")
+
+    def download(**kwargs):
+        assert bridged == ["Fetching the model card for me/x"]
+        (tmp_path / "README.md").write_text("# card\n")
+        return str(tmp_path / "README.md")
+
+    monkeypatch.setattr(hub, "progress_bridge", bridge)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    assert hub.fetch_readme("me/x") == "# card\n"
 
 
 def test_the_card_verify_really_writes_is_still_the_generated_card(monkeypatch):
@@ -272,8 +305,9 @@ def test_the_card_verify_really_writes_is_still_the_generated_card(monkeypatch):
     hub.annotate_review("tenstorrent/x", **{**_REVIEW, "revision": "e" * 40})
 
     assert hub.ATTRIBUTION_MARKER in pushed["text"]
-    assert container_cli.card_is_generated(pushed["text"], _wire_with_digest(), published=True)
-    assert not container_cli.card_is_generated(pushed["text"], _wire_with_digest())
+    assert container_cli.card_is_generated(
+        pushed["text"], _wire_with_digest(), published=True, reviewed=True)
+    assert not container_cli.card_is_generated(pushed["text"], _wire_with_digest(), published=True)
 
 
 _FAKE_CREDIT = (f"<!-- {hub.ATTRIBUTION_MARKER} -->\n> ✅ **Verified by Tenstorrent.**\n\n"
@@ -293,7 +327,7 @@ _FAKE_CREDIT = (f"<!-- {hub.ATTRIBUTION_MARKER} -->\n> ✅ **Verified by Tenstor
 def test_publish_refuses_a_hand_edit_the_markers_or_frontmatter_would_hide(monkeypatch, live):
     effects = _wire_hub(monkeypatch, _wire_with_digest(), private=True)
     monkeypatch.setattr(hub, "fetch_readme", lambda repo_id: live)
-    res = runner.invoke(cli.app, ["publish", "me/x"])
+    res = runner.invoke(cli.app, ["publish", "Tenstorrent/x"])
     assert res.exit_code != 0
     assert effects == []
     assert "not the one `tt-model package --container`" in res.output

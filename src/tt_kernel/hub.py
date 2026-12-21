@@ -819,9 +819,10 @@ def fetch_readme(repo_id: str, revision: Optional[str] = None) -> Optional[str]:
     from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
 
     try:
-        path = hf_hub_download(
-            repo_id=repo_id, repo_type=_REPO_TYPE, filename="README.md", revision=revision
-        )
+        with progress_bridge(f"Fetching the model card for {repo_id}"):
+            path = hf_hub_download(
+                repo_id=repo_id, repo_type=_REPO_TYPE, filename="README.md", revision=revision
+            )
     except LocalEntryNotFoundError:
         raise
     except EntryNotFoundError:

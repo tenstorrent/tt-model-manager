@@ -250,12 +250,13 @@ def _repoint_card_quickstart(readme: Path, new_repo: str) -> bool:
 CARD_DIGEST_KEY = "card_sha256"
 
 
-def card_digest(text: str, *, published: bool = False) -> str:
+def card_digest(text: str, *, published: bool = False, reviewed: bool = False) -> str:
     """sha256 of a card, blind to what tt-model itself rewrites after `package`.
 
     That is the search summary and the Quickstart repo a ``push --repo`` repoints. For a
-    card read back from the Hub (``published``) it is also the catalog tag and the review
-    ``verify`` records: its frontmatter keys and the credit block those keys describe.
+    card read back from the Hub (``published``) it is also the catalog tag. For a
+    Tenstorrent copy (``reviewed``) it is also the review ``verify`` records: its
+    frontmatter keys and the credit block those keys describe.
     Raises ``ValueError`` on malformed frontmatter.
     """
     meta, body, *_ = hub._split_frontmatter(text)
@@ -263,6 +264,7 @@ def card_digest(text: str, *, published: bool = False) -> str:
     tags = hub._existing_tags(meta)
     if published:
         tags.discard(TT_MODEL_CATALOG_TAG)
+    if reviewed:
         source, revision, reviewer, reviewed_at = (meta.pop(k, None) for k in hub._VERIFIED_KEYS)
         if source and reviewer and reviewed_at:
             credit = hub._attribution_block(str(source), revision, str(reviewer), str(reviewed_at))
@@ -277,7 +279,7 @@ def card_digest(text: str, *, published: bool = False) -> str:
 
 
 def card_is_generated(text: Optional[str], manifest: Manifest, *,
-                      published: bool = False) -> Optional[bool]:
+                      published: bool = False, reviewed: bool = False) -> Optional[bool]:
     """Is ``text`` the card `package` rendered? None when the package recorded no digest."""
     recorded = (manifest.container.built or {}).get(CARD_DIGEST_KEY)
     if not recorded:
@@ -285,7 +287,7 @@ def card_is_generated(text: Optional[str], manifest: Manifest, *,
     if text is None:
         return False
     try:
-        return card_digest(text, published=published) == recorded
+        return card_digest(text, published=published, reviewed=reviewed) == recorded
     except ValueError:
         return False
 
