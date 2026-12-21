@@ -80,6 +80,8 @@ shipped in the bundle, instead of embedding the full platform. There is **no emb
   (`--verify <stmt>`, repeatable) — sanity-import the shipped tree, or assert the `ttnn` version it
   was validated against (the installed `ttnn` is only concrete post-install). A failing check fails
   the install.
+- `serve_profiles` / `default_profile`: optional named launch variants of the same install (see
+  [Serve profiles](#serve-profiles)). Omitted from the manifest when the bundle declares none.
 
 ## Install / serve
 `install.sh` builds the venv with uv (`uv venv --relocatable --python <pin>`), then installs in
@@ -127,6 +129,59 @@ the generated `install.sh` and `run.sh`.
 > from inside `tt-model`'s own process. `run.sh` also makes the bundle runnable without `tt-model`
 > (`bash run.sh`); `tt-model serve` is the managed wrapper. The author does not write it.
 > `package-thin` generates it; the author writes `model.py`.
+
+## Serve profiles
+One install can serve more than one hardware shape, for example a 2-chip Blackhole setup and a
+single P150. Declare each shape as a **serve profile** with `package-thin --profiles <file>`, and
+name the default with `--default-profile <name>` (otherwise the first profile is the default). A
+bundle with no profiles has one launch config, exactly as before.
+
+The profiles file is a YAML list. Every field except `name` is optional, and a field a profile
+leaves out inherits the bundle-level value from `--device-count`, `--mesh`, `--mesh-fabric`,
+`--env` and `--extra-arg`:
+
+```yaml
+- name: bh2
+  description: Two Blackhole chips
+- name: p150
+  description: A single P150
+  device_count: 1
+  mesh: 1x1
+  env:
+    FLUX3_MESH: 1x1
+    FLUX3_DIT_WDT: bfp8
+  extra_args:
+    - --stage-overrides
+    - {"0": {"devices": "0"}}
+```
+
+```bash
+tt-model package-thin ... --device-count 2 --mesh 1x2 --env FLUX3_MESH=1x2 \
+  --extra-arg --stage-overrides --extra-arg '{"0": {"devices": "0,1"}}' \
+  --profiles profiles.yaml --default-profile bh2
+```
+
+| field | effect |
+|---|---|
+| `name` | letters, digits, `.`, `_` or `-`; unique |
+| `description` | shown by `tt-model profiles` |
+| `device_count` | chips this profile uses (sizes the chip grant `run.sh` takes) |
+| `mesh` | topology for `MESH_DEVICE`, e.g. `1x1`; an `NxM` mesh must match `device_count` |
+| `fabric` | fabric config; defaults to the bundle's, but a 1-chip profile runs fabric-off |
+| `env` | merged over the bundle's `--env` (the profile wins on a shared key) |
+| `extra_args` | **replaces** the bundle's `--extra-arg` list; `[]` drops them. A YAML mapping or list item is written as one JSON token |
+
+`package-thin` refuses duplicate names, a default that is not a profile, and a mesh that does not
+match the profile's chip count (including a mesh the profile inherits). A `tt-dit-server` profile
+cannot set `extra_args`, because that kind passes none to its app.
+
+At serve time `run.sh` reads `TT_MODEL_PROFILE` (default: the default profile), applies that
+profile's chips, mesh, env and args, and exports `TT_MODEL_PROFILE` so `tt-model ps` can show it.
+An unknown name stops `run.sh` with exit code 2 and the list of profiles. The profile's args come
+before anything passed to `run.sh`, so a caller's own argument still wins. This works the same for
+every `deps.kind`. `tt-model serve <id> --profile <name>` sets the variable for you,
+`tt-model profiles <id>` lists the profiles, and `pull`'s device-count check only needs the
+smallest profile's chips.
 
 ## Serving front end: `deps.kind` picks vLLM or a direct ASGI app
 
