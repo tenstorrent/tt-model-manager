@@ -360,6 +360,29 @@ def embed_summary_in_readme(path: Path, summary: str) -> None:
     path.write_bytes(updated.encode("utf-8"))
 
 
+def pipeline_tag_of_readme(path: Path) -> Optional[str]:
+    """Read ``pipeline_tag`` from a local README.md's YAML frontmatter, or None."""
+    try:
+        raw = path.read_bytes().decode("utf-8")
+    except OSError:
+        return None
+    meta, *_ = _split_frontmatter(raw)
+    tag = meta.get("pipeline_tag")
+    return tag.strip() if isinstance(tag, str) and tag.strip() else None
+
+
+def embed_pipeline_tag_in_readme(path: Path, pipeline_tag: str) -> bool:
+    """Write ``pipeline_tag`` into a local README.md's frontmatter; True when it changed."""
+    raw = path.read_bytes().decode("utf-8")
+    meta, body, nl, after, bom, had_fm = _split_frontmatter(raw)
+    if meta.get("pipeline_tag") == pipeline_tag:
+        return False
+    meta["pipeline_tag"] = pipeline_tag
+    updated = _render_frontmatter(meta, body, nl=nl, after=after, bom=bom, had_frontmatter=had_fm)
+    path.write_bytes(updated.encode("utf-8"))
+    return True
+
+
 def remove_summary_from_readme(path: Path) -> bool:
     """Remove ``tt_model_summary`` from a local README.md in place. Returns True if removed."""
     try:
@@ -446,11 +469,12 @@ def _existing_tags(meta: dict) -> set[str]:
     return {str(t) for t in (raw_tags or [])}
 
 
-def tag_repo(repo_id: str, tags: List[str], *, summary: Optional[str] = None) -> bool:
-    """Write metadata tags (and optional summary) to a repo's model card frontmatter.
+def tag_repo(repo_id: str, tags: List[str], *, summary: Optional[str] = None,
+             pipeline_tag: Optional[str] = None) -> bool:
+    """Write metadata tags (and optional summary / pipeline_tag) to a repo's model card frontmatter.
 
-    Mutates only ``tags`` (and ``tt_model_summary`` when given) in raw YAML frontmatter so
-    unrelated fields — ``license``, ``pipeline_tag``, ``model-index``, etc. — survive intact.
+    Mutates only ``tags`` (and ``tt_model_summary`` / ``pipeline_tag`` when given) in raw YAML
+    frontmatter so unrelated fields — ``license``, ``model-index``, etc. — survive intact.
     Transient read failures raise instead of overwriting an existing README with an empty one.
     """
     text = normalize_summary(summary)
@@ -458,11 +482,14 @@ def tag_repo(repo_id: str, tags: List[str], *, summary: Optional[str] = None) ->
     def _mutate(meta: dict, _missing: bool) -> bool:
         existing = _existing_tags(meta)
         summary_same = not text or meta.get(TT_MODEL_SUMMARY_KEY) == text
-        if set(tags) <= existing and summary_same:
+        task_same = not pipeline_tag or meta.get("pipeline_tag") == pipeline_tag
+        if set(tags) <= existing and summary_same and task_same:
             return False
         meta["tags"] = sorted(existing | set(tags))
         if text:
             meta[TT_MODEL_SUMMARY_KEY] = text
+        if pipeline_tag:
+            meta["pipeline_tag"] = pipeline_tag
         return True
 
     return _edit_remote_readme(repo_id, _mutate, commit_message="Update model card metadata")
