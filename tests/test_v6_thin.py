@@ -61,12 +61,11 @@ def test_thin_layout_and_manifest(tmp_path):
     assert m2.is_thin and m2.deps.python == "3.12"
 
 
-def test_thin_default_requirements_template_has_todo_pins(tmp_path):
+def test_thin_default_requirements_template_pins_stock_ttnn(tmp_path):
     staged, _ = _stage_thin(tmp_path)
     req = (staged / "requirements.txt").read_text()
-    assert "ttnn>=0.77" in req                       # engine resolves from PyPI today
-    assert "tt-metal-models" in req                  # the models wheel (incl. tt_transformers)
-    assert "tt-metal#54478" in req                   # tracks the upstream packaging PR (#29 M0)
+    assert "ttnn>=0.77" in req                       # engine resolves from PyPI
+    assert "tt-metal-models" not in req and "TODO" not in req
     assert "SFPI" in req and "NOT listed" in req     # SFPI is an external box dep
     # vLLM must NOT be a pin here — it's the empty-target build done by install.sh; the plugin ships
     # as a bundled wheel. A resolvable `vllm` pin would clobber the empty build with the CUDA wheel.
@@ -311,7 +310,7 @@ def test_thin_ships_plugin_and_ops_as_wheels_by_path(tmp_path):
 
 def test_thin_models_wheel_is_installed_by_exact_path(tmp_path):
     # The staged wheel must win even when an index carries the same package version.
-    mw = tmp_path / "tt_metal_models-0.77.0-py3-none-any.whl"; mw.write_bytes(b"PK\x03\x04")
+    mw = tmp_path / "model_library-0.77.0-py3-none-any.whl"; mw.write_bytes(b"PK\x03\x04")
     staged, m = _stage_thin(tmp_path, models_wheels=[mw])
     assert m.deps.models_wheels == [f"wheels/{mw.name}"]
     assert m.deps.wheels == []

@@ -1197,20 +1197,12 @@ def stage_package(
     return manifest
 
 
-# Placeholder requirements for a v6 thin bundle when the author doesn't supply one. Reflects the
-# issue #29 plan exactly; the not-yet-published deps are commented TODOs the lab uncomments/pins
-# once TTTv2 and the models wheel land (M0).
+# Placeholder requirements for a v6 thin bundle when the author doesn't supply one.
 _THIN_REQUIREMENTS_TEMPLATE = """\
 # v6 thin bundle — per-model venv dependency pins (see issue #29).
 # SFPI + firmware are EXTERNAL box deps (installer-managed) and are NOT listed here.
 #
-# The models tree (incl. tt_transformers) is packaged as `tt-metal-models`, which pins ttnn
-# exactly (tt-metal-models==X => ttnn==X). In progress upstream: tenstorrent/tt-metal#54478
-# (pip/apt/dnf). Once published, this ONE pin pulls the matching ttnn transitively:
-# tt-metal-models==<X>     # TODO: pin once published (#29 M0 / tt-metal#54478)
-#
-ttnn>=0.77                 # engine (PyPI today; bundles the tt-metal runtime). Until tt-metal-models
-                           # lands you pin ttnn directly; after, tt-metal-models pulls the exact ttnn.
+ttnn>=0.77                 # engine (from PyPI; bundles the tt-metal runtime)
 #
 # vLLM is NOT pinned here. It is stock upstream vLLM built with VLLM_TARGET_DEVICE=empty and is
 # installed by install.sh in its own ordered step (mirroring tenstorrent/vllm-tt-plugin's
@@ -1235,18 +1227,12 @@ numpy>=1.24.4,<2
 
 # Template for a kind="tt-dit-server" thin bundle with no author-supplied --requirements: the same
 # base HTTP stack the v5.1 container schema's TtDitServerLauncher.DEFAULT_PACKAGES ships, plus a
-# TODO placeholder for the model's own deps — mirroring _THIN_REQUIREMENTS_TEMPLATE's own shape.
+# placeholder for the model's own deps — mirroring _THIN_REQUIREMENTS_TEMPLATE's own shape.
 _THIN_DIT_REQUIREMENTS_TEMPLATE = """\
 # v6 thin bundle, kind="tt-dit-server" — per-model venv dependency pins (see issue #29).
 # SFPI + firmware are EXTERNAL box deps (installer-managed) and are NOT listed here.
 #
-# The models tree (incl. tt_transformers) is packaged as `tt-metal-models`, which pins ttnn
-# exactly (tt-metal-models==X => ttnn==X). In progress upstream: tenstorrent/tt-metal#54478
-# (pip/apt/dnf). Once published, this ONE pin pulls the matching ttnn transitively:
-# tt-metal-models==<X>     # TODO: pin once published (#29 M0 / tt-metal#54478)
-#
-ttnn>=0.77                 # engine (PyPI today; bundles the tt-metal runtime). Until tt-metal-models
-                           # lands you pin ttnn directly; after, tt-metal-models pulls the exact ttnn.
+ttnn>=0.77                 # engine (from PyPI; bundles the tt-metal runtime)
 #
 # No tokens/KV-cache/continuous batching for this kind, so no vLLM step — run.sh serves `app`
 # directly with uvicorn. Base HTTP stack (matches launchers.TtDitServerLauncher.DEFAULT_PACKAGES —
@@ -1298,13 +1284,13 @@ _EXACT_PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*===?\s*([^\s;,#]+)")
 
 
 def pinned_ttnn_version(requirements_text: str) -> Optional[str]:
-    """The exact ttnn version a requirements file pins (``ttnn==X``, else ``tt-metal-models==X``)."""
+    """The exact ttnn version a requirements file pins (``ttnn==X``)."""
     pins: Dict[str, str] = {}
     for line in requirements_text.splitlines():
         m = _EXACT_PIN.match(line.split("#", 1)[0].strip())
         if m:
             pins[re.sub(r"[-_.]+", "-", m.group(1).lower())] = m.group(2)
-    return pins.get("ttnn") or pins.get("tt-metal-models")
+    return pins.get("ttnn")
 
 
 def stage_thin_package(
@@ -1429,7 +1415,7 @@ def stage_thin_package(
         _normalize_staged_symlinks(staged / EXTRA_CODE_DIR)
         extra_code_rel = EXTRA_CODE_DIR
 
-    # requirements.txt: the author's index pins, or a #29 template with TODO lines to fill —
+    # requirements.txt: the author's index pins, or a template —
     # kind="tt-dit-server" gets its own template (base HTTP stack instead of vLLM notes), and an
     # author-supplied file for that kind still gets the base HTTP stack merged in (name-deduped —
     # an explicit pin wins), matching TtDitServerLauncher's own DEFAULT_PACKAGES filtering.

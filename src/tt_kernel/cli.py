@@ -753,7 +753,7 @@ def package_thin(
         'Required for --kind tt-dit-server; not used by --kind vllm.'),
     requirements: Optional[str] = typer.Option(
         None, "--requirements", help="requirements.txt of pip pins (stock ttnn and the model's deps). "
-        "Omitted => a #29 template with TODO pins for the not-yet-published wheels."),
+        "Omitted => a template that pins stock ttnn."),
     constraints: Optional[str] = typer.Option(
         None, "--constraints", help="Optional fully resolved constraints file applied to every "
         "dependency-resolving install step."),
@@ -805,7 +805,7 @@ def package_thin(
     python_version: str = typer.Option("3.12", "--python", help="Pinned interpreter (uv provisions)."),
     tt_metal_version: Optional[str] = typer.Option(
         None, "--tt-metal-version", help="Record this TT-Metalium version in the manifest. "
-        "Default: the exact ttnn (or tt-metal-models) pin in --requirements, else this host's."),
+        "Default: the exact ttnn pin in --requirements, else this host's."),
     max_num_seqs: Optional[int] = typer.Option(None, "--max-num-seqs"),
     block_size: Optional[int] = typer.Option(None, "--block-size"),
     max_model_len: Optional[int] = typer.Option(None, "--max-model-len"),
@@ -1033,9 +1033,6 @@ def package_thin(
         console.note(f"no task recorded: --kind {kind} has no default; pass --pipeline-tag "
                      "(e.g. text-to-image) so the Hub and tools know what the model does.",
                      marker="!", style="warning")
-    if requirements is None:
-        console.note("requirements.txt has TODO pins for TTTv2 + the models wheel (issue #29 M0) — "
-                     "edit them once those wheels publish.", marker="!", style="warning")
     staged_readme = staged / "README.md"
     local_readme_summary: Optional[str] = None
     if staged_readme.is_file():

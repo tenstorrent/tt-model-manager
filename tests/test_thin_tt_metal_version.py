@@ -48,8 +48,6 @@ def test_host_version_only_without_an_exact_pin(tmp_path, stale_host):
 @pytest.mark.parametrize("text,want", [
     ("ttnn==0.78.0\n", "0.78.0"),
     ("TTNN == 0.78.0 ; python_version >= '3.10'\n", "0.78.0"),
-    ("tt-metal-models==0.79.0\n", "0.79.0"),
-    ("tt_metal_models==0.79.0\nttnn==0.78.0\n", "0.78.0"),
     ("# ttnn==0.1.0\nttnn-extras==2\n", None),
     ("ttnn>=0.77\n", None),
 ])
