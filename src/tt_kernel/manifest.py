@@ -217,6 +217,10 @@ class Deps(BaseModel):
     # imports. Auto-derived at package time (see packaging.stage_thin_package) — METADATA only,
     # for discovery/provenance. A subset of ``wheels``; it never drives installation.
     custom_ops: List[str] = Field(default_factory=list)
+    # Named launch variants (see ``ThinProfile``); run.sh picks one from ``TT_MODEL_PROFILE``.
+    # Empty => the bundle has one launch config, exactly as before this field existed.
+    serve_profiles: List["ThinProfile"] = Field(default_factory=list)
+    default_profile: Optional[str] = None    # None => the first profile
     # vLLM core install (empty-target, for the plugin). None => bundle serves no vLLM (non-vLLM model).
     vllm: Optional["Vllm"] = None
     model_dir: str = "."                     # where model.py lives (bundle root), added to PYTHONPATH
@@ -245,6 +249,59 @@ class Deps(BaseModel):
         if self.card is None:
             data.pop("card", None)
         return data
+
+
+class ThinProfile(BaseModel):
+    """A named launch variant of a v6 thin bundle: the same install, another chip count/mesh/env/args.
+
+    Unset fields inherit the bundle's values. ``env`` merges over the bundle's ``env``;
+    ``extra_args`` replaces ``resources.extra_args`` (``[]`` drops them). ``fabric`` defaults to the
+    bundle's ``mesh.fabric``, except that a 1-chip profile runs fabric-off.
+    """
+
+    name: str
+    description: Optional[str] = None
+    device_count: Optional[int] = None
+    mesh: Optional[str] = None               # topology, e.g. "1x1" (the bundle's --mesh)
+    fabric: Optional[str] = None
+    env: Optional[Dict[str, str]] = None
+    extra_args: Optional[List[str]] = None
+
+
+# A profile name is a bare word: run.sh matches it in a `case` and `serve --profile` takes it.
+_PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_GRID_RE = re.compile(r"(\d+)[xX](\d+)")
+
+
+def check_thin_profiles(
+    profiles: List[ThinProfile], default: Optional[str], *, kind: str, device_count: int,
+    mesh: Optional["Mesh"],
+) -> None:
+    """Raise ValueError when a v6 bundle's serve profiles cannot all be launched as declared."""
+    if default is not None and not profiles:
+        raise ValueError("a default profile needs serve profiles to choose from")
+    names = [p.name for p in profiles]
+    for n in names:
+        if not _PROFILE_NAME_RE.fullmatch(n):
+            raise ValueError(f"profile name {n!r} must be letters, digits, '.', '_' or '-'")
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    if dupes:
+        raise ValueError(f"duplicate profile name(s): {', '.join(dupes)}")
+    if default is not None and default not in names:
+        raise ValueError(f"default profile {default!r} is not one of: {', '.join(names)}")
+    for p in profiles:
+        count = p.device_count if p.device_count is not None else device_count
+        if count < 1:
+            raise ValueError(f"profile {p.name!r}: device_count must be at least 1")
+        topology = p.mesh if p.mesh is not None else (mesh.topology if mesh else None)
+        grid = _GRID_RE.fullmatch(topology or "")
+        if grid and int(grid[1]) * int(grid[2]) != count:
+            where = "" if p.mesh is not None else " (inherited from the bundle; set the profile's mesh)"
+            raise ValueError(f"profile {p.name!r}: mesh {topology}{where} is "
+                             f"{int(grid[1]) * int(grid[2])} chip(s) but device_count is {count}")
+        if kind == "tt-dit-server" and p.extra_args:
+            raise ValueError(f"profile {p.name!r}: kind tt-dit-server serves its app with uvicorn "
+                             "and takes no extra_args")
 
 
 class Mesh(BaseModel):
@@ -561,6 +618,55 @@ class Manifest(BaseModel):
         """Every checkpoint the runtime needs, primary first and then auxiliaries."""
         return ([self.weights] if self.weights is not None else []) + list(self.auxiliary_weights)
 
+    @property
+    def thin_profiles(self) -> List[ThinProfile]:
+        """A v6 bundle's serve profiles (empty for every other bundle, and for one with none)."""
+        return list(self.deps.serve_profiles) if self.deps is not None else []
+
+    def default_thin_profile(self) -> Optional[str]:
+        """The profile run.sh launches when none is asked for, or None without profiles."""
+        if not self.thin_profiles:
+            return None
+        return self.deps.default_profile or self.thin_profiles[0].name
+
+    def with_thin_profile(self, name: str) -> "Manifest":
+        """This manifest with profile ``name`` applied, as a profile-less bundle that launches it."""
+        profile = next((p for p in self.thin_profiles if p.name == name), None)
+        if profile is None:
+            names = ", ".join(p.name for p in self.thin_profiles) or "none"
+            raise ValueError(f"no serve profile named {name!r}; this bundle has: {names}")
+        count = profile.device_count if profile.device_count is not None else self.device_count
+        base = self.mesh
+        topology = profile.mesh if profile.mesh is not None else (base.topology if base else None)
+        fabric = profile.fabric if profile.fabric is not None else (
+            base.fabric if base and count > 1 else None)
+        mesh = Mesh(devices=count, topology=topology, fabric=fabric) \
+            if (base is not None or topology or fabric) else None
+        resources = self.resources
+        if profile.extra_args is not None:
+            resources = (resources or Resources()).model_copy(
+                update={"extra_args": list(profile.extra_args)})
+        return self.model_copy(update={
+            "device_count": count, "mesh": mesh, "resources": resources,
+            "env": {**self.env, **(profile.env or {})},
+            "deps": self.deps.model_copy(update={"serve_profiles": [], "default_profile": None}),
+        })
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_profiles(self, handler):
+        """Keep a bundle without serve profiles byte-identical; drop a profile's unset fields."""
+        data = handler(self)
+        deps = data.get("deps")
+        if isinstance(deps, dict):
+            if not deps.get("serve_profiles"):
+                deps.pop("serve_profiles", None)
+            else:
+                deps["serve_profiles"] = [{k: v for k, v in p.items() if v is not None}
+                                          for p in deps["serve_profiles"]]
+            if deps.get("default_profile") is None:
+                deps.pop("default_profile", None)
+        return data
+
     # Shared serving blocks — rendered into the plugin-owned vllm_metadata.json at pull/serve.
     mesh: Optional[Mesh] = None
     entrypoint: Optional[Entrypoint] = None
@@ -688,11 +794,14 @@ def compare(manifest: Manifest, local: "LocalEnv") -> CompatibilityReport:  # no
     # Only a bundle that needs MORE devices than the host has is a problem — its mesh cannot
     # be formed. Needing fewer (bundle < local) is normal: the model uses a subset of the
     # chips, so it must install and serve with no warning and no --force.
-    if local.device_count and manifest.device_count > local.device_count:
+    # A v6 bundle with serve profiles runs on as few chips as its smallest profile needs.
+    need = min([manifest.with_thin_profile(p.name).device_count for p in manifest.thin_profiles]
+               or [manifest.device_count])
+    if local.device_count and need > local.device_count:
         issues.append(
             Incompatibility(
                 field="device_count",
-                expected=str(manifest.device_count),
+                expected=str(need),
                 detected=str(local.device_count),
                 fatal=False,
             )

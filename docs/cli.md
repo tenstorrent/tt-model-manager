@@ -17,6 +17,7 @@ tt-model serve you/mymodel --print                 # print the exact launch comm
 tt-model serve you/mymodel --local-only            # require an installed bundle; do not hit the Hub
 tt-model serve you/mymodel --port 8001             # serve's own option; see the pass-through rule below
 tt-model serve you/mymodel --extra vllm-arg        # anything serve does not own is passed through to vLLM
+tt-model serve you/mymodel --profile p150         # a container package or v6 bundle: launch a named serve profile
 tt-model serve you/mymodel --name b --detach       # container packages: a second, named instance (own chips + port)
 
 tt-model check "hello"                              # send the running model a request that suits it
@@ -43,8 +44,12 @@ and go straight to launch. For a v5.1 container package, `serve` runs the image 
 **Pass-through rule.** `--port`, `--print`, `--local-only`, `--force`, `--arch`, `--profile`,
 `--detach`, `--no-weights`, `--refresh`, `--no-update-check`, `--device-id`, and `--name` are `serve`'s
 own options and can appear before or after the bundle id. Anything else after the id passes through to vLLM unchanged. This rule is the
-same for every package format. `--profile`, `--device-id` and `--name` act only on a v5.1 container
-package; a v5/v6 bundle has one launch config, so `serve` ignores them there and prints a note
+same for every package format. `--profile` picks a serve profile of a v5.1 container package or of a
+v6 bundle that declares profiles (`serve` checks the name, and the bundle's `run.sh` applies the
+profile's chips, mesh, env and args; see
+[thin_packages.md](thin_packages.md#serve-profiles)). `--device-id` and `--name` act only on a
+v5.1 container package. A v5/v6 bundle without profiles has one launch config, so `serve` ignores
+`--profile` there, as it ignores `--device-id` and `--name` on any v5/v6 bundle, and prints a note
 saying so.
 
 To serve several packages at once, see [multi_model.md](multi_model.md).
@@ -90,7 +95,7 @@ tt-model search gemma                               # discover published bundles
 tt-model search gemma --catalog                     # only bundles listed in the community catalog
 tt-model search --arch blackhole                    # only bundles tagged for an arch
 tt-model list                                       # locally installed bundles, and whether each can serve now
-tt-model profiles you/mymodel                       # container packages: serve profiles + the default
+tt-model profiles you/mymodel                       # serve profiles + the default (container package, or v6 bundle: installed, staged folder, or Hub)
 ```
 
 A plain `tt-model pull <id>` reinstalls a stale bundle in place and reuses an up-to-date one.
@@ -101,7 +106,8 @@ described in [publishing.md](publishing.md#how-compatibility-is-checked).
 
 ```bash
 tt-model package      --container tt-model.yaml     # build a v5.1 container package (stages a dir)
-tt-model package-thin you/mymodel ...               # author + push a v6 thin bundle
+tt-model package-thin you/mymodel ...               # author + push a v6 thin bundle (BETA, unsupported)
+tt-model package-thin ... --profiles profiles.yaml --default-profile bh2   # v6: declare serve profiles (thin_packages.md#serve-profiles)
 tt-model push         build/mymodel                 # push a staged v5.1 container package (repo id from its manifest)
 tt-model publish      you/mymodel                   # list a public bundle in the community catalog
 tt-model unpublish    you/mymodel                   # delist (repo untouched)
