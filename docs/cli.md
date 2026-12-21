@@ -25,8 +25,8 @@ tt-model check "hello" --print                      # emit the equivalent curl i
 tt-model check "a red fox" --task text-to-image -o fox.jpg   # name the task when no manifest says it
 
 tt-model check "hello" --name b                     # send it to the instance named b
-tt-model stop you/mymodel                          # stop the running server (SIGTERM first; container or v5/v6 bundle)
-tt-model stop you/mymodel --name b                 # stop only instance b (without --name: every instance)
+tt-model stop you/mymodel                          # stop the running server (SIGTERM first; container, or every serve of a v5/v6 bundle)
+tt-model stop you/mymodel --name b                 # container packages: stop only instance b (without --name: every instance)
 tt-model logs you/mymodel                          # container packages: show the server logs
 tt-model ps                                        # every model server on this host: chips, endpoint, status (--json too)
 tt-model deploy up my-deployment.yaml               # several models side by side, each on its own chips + port
