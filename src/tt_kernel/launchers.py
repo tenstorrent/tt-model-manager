@@ -15,7 +15,7 @@ Five kinds, named for what they ARE rather than for their age:
     Stock ``vllm==X.Y.Z`` from PyPI (built from sdist with ``VLLM_TARGET_DEVICE=empty``)
     plus the standalone ``tenstorrent/vllm-tt-plugin``. Upstream vLLM grew a *platform
     plugin* API so an out-of-tree hardware backend no longer needs a fork; this is that
-    arrangement, and it is where Tenstorrent is heading. Launched with ``vllm serve``.
+    arrangement. Launched with ``vllm serve``.
 
 ``vllm-fork``
     The ``tenstorrent/vllm`` fork with the plugin in-tree at ``plugins/vllm-tt-plugin``,

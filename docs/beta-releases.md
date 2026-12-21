@@ -34,8 +34,8 @@ is cut first, then tt-cli's.
 
 ## Feature flags
 
-Feature flags (`off`, `beta`, `stable`, as in tt-cli) come in a follow-up.
-Until then, a beta carries whatever is on `main` when its branch is cut.
+tt-model has no feature flags. A beta carries whatever is on `main` when its
+branch is cut.
 
 ## Cutting a beta
 

@@ -6,8 +6,7 @@
 > kind, [#51](https://github.com/tenstorrent/tt-model-manager/pull/51) making the image
 > digest its identity, and [#167](https://github.com/tenstorrent/tt-model-manager/pull/167)
 > adding the `http-server` kind). The design is additive: `container` is a new optional block on the
-> existing manifest, so v5/v6 are untouched. A few items are called out below as
-> **planned**; everything else is implemented.
+> existing manifest, so v5/v6 are untouched.
 
 A **container package** ships the whole platform *inside an OCI image*: Ubuntu, the built
 tt-metal tree, vLLM, the Tenstorrent vLLM plugin, and the model's own code — all pinned,
@@ -136,8 +135,8 @@ publishing `device_count: 1` with nothing said. Box names (`QB2`, `T3K`, `TG`) b
 
 - **`vllm-plugin`** (default) — stock `vllm==X.Y.Z` from PyPI (built from sdist in the image
   with `VLLM_TARGET_DEVICE=empty`) plus the standalone `tenstorrent/vllm-tt-plugin`.
-  Upstream vLLM's platform-plugin API means a hardware backend no longer needs a fork; this
-  is where Tenstorrent is heading. Launched with `vllm serve`. Its `runtime:` block wants a
+  Upstream vLLM's platform-plugin API means a hardware backend no longer needs a fork.
+  Launched with `vllm serve`. Its `runtime:` block wants a
   `vllm` source (`{version}`, `{wheel}`, or `{path}`), a `plugin` source (`{path}` — the
   default — or `{repo, ref}` or `{version}`), and `extra_models_dir` (the directory the
   plugin scans for per-model `vllm_metadata.json` files, which must be covered by
@@ -341,8 +340,7 @@ its name or routes (`docker inspect --format '{{json .Config.Labels}}' <containe
 so it is `true` for `vllm-plugin`/`vllm-fork` and `false` for `tt-dit-server` and `http-server`
 (even a server that answers `/v1/models`). `tool_calling` and `reasoning` read only the profile's
 `capabilities`, so a server that turns tools on through its own argv still shows `false`. A
-semantic task label (`chat` / `image_generation` / …) needs a new authored field and is a
-deliberate follow-up, so it is not guessed; `kind` + `openai_compatible` already distinguish a chat stack from a diffusion one.
+semantic task label (`chat` / `image_generation` / …) is not guessed; `kind` + `openai_compatible` already distinguish a chat stack from a diffusion one.
 
 `serve` starts the container and then watches it boot, as a short checklist of the boot's
 landmarks parsed out of the container log — never the log itself:
@@ -650,12 +648,12 @@ so `serve --print` exercises every flag; the manifest's front-loaded validation 
 on a machine that does not have the author's tt-metal tree. Run the whole suite with
 `pytest -q`.
 
-## Not covered yet (planned)
+## Known limitations
 
 - Image size is unoptimised: `tools/triage` (~75 MB) and `tt_metal/pre-compiled` (~187 MB) are
-  flagged in the Dockerfile as candidates to prune once a build is green.
+  flagged in the Dockerfile as candidates to prune.
 - `package` leaves a ~10 GB image per build and never cleans up older tags of the same model;
-  `tt-model rm` only undoes a *pull*, so an author's images accumulate. No `--prune-previous`
-  yet.
+  `tt-model rm` only undoes a *pull*, so an author's images accumulate. There is no
+  `--prune-previous`.
 - The `vllm-plugin` and `tt-dit-server` kinds have run on hardware; `vllm-fork` is
   argv-tested; `http-server` was brought up for one model in #167.

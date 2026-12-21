@@ -63,8 +63,7 @@ _INSTANCE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 #: reverse-engineer a served package from its repo name, image name, or routes (issue #140).
 #: Distinct from the ``org.tenstorrent.tt-model.*`` labels above, which are operational (we use
 #: them to FIND and manage our own containers). Only facts the manifest already knows are emitted;
-#: a semantic task taxonomy (chat / image_generation / ...) needs a manifest field and is a
-#: deliberate follow-up, so it is NOT guessed here.
+#: a semantic task taxonomy (chat / image_generation / ...) is NOT guessed here.
 DESCRIPTOR_LABEL_NS = "tt.model"
 
 
