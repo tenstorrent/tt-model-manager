@@ -20,6 +20,7 @@ runs is the venv's, not the host's, so no host tt-metal/version check applies.
 
 from __future__ import annotations
 
+import re
 from typing import Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer
@@ -173,6 +174,30 @@ THIN_KINDS = ("vllm", "tt-dit-server", "vllm-omni")
 # ``Deps.app`` with uvicorn.
 VLLM_THIN_KINDS = ("vllm", "vllm-omni")
 
+# A thin kind's task when the author states none (as the container launchers' DEFAULT_PIPELINE_TAG).
+# A tt-dit-server app's API is its author's own, and a vllm-omni pipeline's task depends on its
+# stages (image, speech, ...), so neither has a default.
+THIN_DEFAULT_PIPELINE_TAG: Dict[str, Optional[str]] = {"vllm": "text-generation"}
+
+# A Hub task id's shape ("text-to-image"); not a closed list, since the Hub adds tasks.
+_PIPELINE_TAG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def thin_default_pipeline_tag(kind: str) -> Optional[str]:
+    """The task a thin bundle of ``kind`` serves when its card states none, or None."""
+    return THIN_DEFAULT_PIPELINE_TAG.get(kind)
+
+
+def check_pipeline_tag(tag: str) -> str:
+    """``tag`` normalised (trimmed, lowercased), or ValueError when it is not a Hub task id."""
+    norm = tag.strip().lower()
+    if not _PIPELINE_TAG_RE.fullmatch(norm):
+        raise ValueError(
+            f"pipeline_tag {tag!r} is not a Hugging Face task id — use the Hub's form, "
+            "e.g. text-generation, text-to-image, text-to-speech."
+        )
+    return norm
+
 
 class Deps(BaseModel):
     """v6 "thin" bundle: the per-model venv is built from pip dependency pins + bundled wheels,
@@ -241,15 +266,19 @@ class Deps(BaseModel):
     app: Optional[str] = None
     # vLLM-Omni install + stage layout for kind="vllm-omni" (None for every other kind).
     omni: Optional[VllmOmni] = None
+    # The v6 analog of ContainerSpec.card. None means "cannot tell", not "no task".
+    card: Optional["CardSpec"] = None
 
     @model_serializer(mode="wrap")
-    def _omit_empty_custom_ops(self, handler):
-        """Leave ``custom_ops`` out when empty so a bundle with no ops carries no stray field."""
+    def _omit_empty_fields(self, handler):
+        """Leave ``custom_ops`` / ``omni`` / ``card`` out when empty so a bundle carries no stray field."""
         data = handler(self)
         if not self.custom_ops:
             data.pop("custom_ops", None)
         if self.omni is None:
             data.pop("omni", None)
+        if self.card is None:
+            data.pop("card", None)
         return data
 
 
@@ -613,6 +642,15 @@ class Manifest(BaseModel):
         v5/v6 install path must not claim it. ``compare()`` already treats every schema the same
         way (arch + device_count), which is exactly what a container needs too."""
         return self.is_self_contained or self.is_thin
+
+    @property
+    def card(self) -> Optional[CardSpec]:
+        """The card metadata: ``container.card`` (v5.1) or ``deps.card`` (v6)."""
+        if self.container is not None:
+            return self.container.card
+        if self.deps is not None:
+            return self.deps.card
+        return None
 
     def to_json(self) -> str:
         return self.model_dump_json(indent=2)

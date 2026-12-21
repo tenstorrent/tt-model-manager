@@ -47,7 +47,9 @@ from .manifest import (
     Mesh,
     Resources,
     WeightsRef,
+    check_pipeline_tag,
     compare,
+    thin_default_pipeline_tag,
 )
 
 def _did_you_mean(argv: List[str]) -> Optional[str]:
@@ -832,6 +834,12 @@ def package_thin(
         None, "--tt-config-json", help='JSON object merged into --additional-config {"tt": ...}.'),
     env: Optional[List[str]] = typer.Option(None, "--env", help="KEY=VALUE serving env (repeatable)."),
     readme: Optional[str] = typer.Option(None, "--readme", help="Authored model card staged verbatim as README.md."),
+    pipeline_tag: Optional[str] = typer.Option(
+        None, "--pipeline-tag", help="The Hugging Face task the model serves (text-generation, "
+        "text-to-image, text-to-speech, ...). Recorded in the manifest's card and written to "
+        "the README frontmatter, so the Hub, `check`, and tools reading the pulled bundle agree. "
+        "Default: an authored --readme's pipeline_tag, else the kind's (text-generation for "
+        "vllm; none for tt-dit-server or vllm-omni, whose task only you know)."),
     provenance: Optional[str] = typer.Option(
         None, "--provenance", help="JSON object staged verbatim as PROVENANCE.json."),
     name: Optional[str] = typer.Option(None, "--name"),
@@ -1001,6 +1009,23 @@ def package_thin(
             raise _err(f"{label} {str(path)!r} is not a file.")
     bundle_name = name or (repo_id.split("/")[-1] if repo_id else
                            model_path.stem if model_path else weights.split("/")[-1])
+    # The manifest's card is the task's one source; an authored README must agree with it.
+    task: Optional[str] = None
+    if pipeline_tag:
+        try:
+            task = check_pipeline_tag(pipeline_tag)
+        except ValueError as exc:
+            raise _err(f"--pipeline-tag: {exc}")
+    readme_task = hub.pipeline_tag_of_readme(readme_path) if readme_path else None
+    if readme_task:
+        try:
+            readme_task = check_pipeline_tag(readme_task)
+        except ValueError as exc:
+            raise _err(f"{readme_path}: {exc}")
+        if task and task != readme_task:
+            raise _err(f"--pipeline-tag {task} contradicts {readme_path.name}'s pipeline_tag "
+                       f"{readme_task}; give one (the manifest and the card must agree).")
+        task = task or readme_task
 
     if out:
         staged = Path(out).expanduser()
@@ -1027,7 +1052,7 @@ def package_thin(
         vllm_version=vllm_version, with_vllm=with_vllm,
         weights=weights_block, device_count=device_count, mesh=mesh, env=env_map,
         resources=resources, capabilities=capabilities, readme=readme_path,
-        provenance=provenance_path, python_version=python_version,
+        provenance=provenance_path, python_version=python_version, pipeline_tag=task,
         tt_metal_version=(
             tt_metal_version
             or packaging.pinned_ttnn_version(Path(requirements).expanduser().read_text()
@@ -1078,6 +1103,13 @@ def package_thin(
         console.note(f"serves: {manifest.deps.app}  (uvicorn, kind={manifest.deps.kind})")
     if manifest.weights:
         console.note(f"weights (pointer): {manifest.weights.repo_id}", marker="•")
+    card_task = manifest.card.pipeline_tag if manifest.card else None
+    if card_task:
+        console.note(f"task: {card_task}", marker="•")
+    else:
+        console.note(f"no task recorded: --kind {kind} has no default; pass --pipeline-tag "
+                     "(e.g. text-to-image) so the Hub and tools know what the model does.",
+                     marker="!", style="warning")
     if requirements is None:
         console.note("requirements.txt has TODO pins for TTTv2 + the models wheel (issue #29 M0) — "
                      "edit them once those wheels publish.", marker="!", style="warning")
@@ -1094,6 +1126,12 @@ def package_thin(
         except ValueError as exc:
             raise _err(f"Cannot update {staged_readme}: {exc}")
         local_readme_summary = summary_text
+    # Only a stated task rewrites an authored README; a kind's default leaves it byte-identical.
+    if task and staged_readme.is_file():
+        try:
+            hub.embed_pipeline_tag_in_readme(staged_readme, task)
+        except ValueError as exc:
+            raise _err(f"Cannot update {staged_readme}: {exc}")
     if repo_id is None:
         console.note("no push target — staged only")
         return
@@ -1123,9 +1161,11 @@ def package_thin(
     if prev_summary:
         console.note(f"kept the summary for {repo_id}", marker="•")
     summary_for_tag = summary_text if not staged_readme.is_file() else None
+    # Without a staged README, the card edit carries the task.
+    task_for_tag = card_task if not staged_readme.is_file() else None
     try:
-        if summary_for_tag:
-            hub.tag_repo(repo_id, tags, summary=summary_for_tag)
+        if summary_for_tag or task_for_tag:
+            hub.tag_repo(repo_id, tags, summary=summary_for_tag, pipeline_tag=task_for_tag)
         else:
             hub.tag_repo(repo_id, tags)
     except Exception as exc:  # tagging is best-effort
@@ -1260,7 +1300,9 @@ def _materialize_and_record(
             # A user who pre-staged weights keeps them across a reinstall (resumable from the HF
             # cache) instead of silently dropping them and refetching at load time.
             typer.echo(f"Downloading weights {manifest.weights.repo_id} ...")
-            weights_path = runtime.download_weights(manifest.weights, runtime.serve_hub_cache(dest))
+            shared = runtime.uses_shared_hf_cache(dest, thin=manifest.is_thin)
+            weights_path = runtime.download_weights(
+                manifest.weights, runtime.serve_hub_cache(dest, thin=shared))
 
         run_script = dest / ((manifest.bundled.run_script if manifest.bundled else None) or "run.sh")
         localdb.record(repo_id, {
@@ -1876,7 +1918,7 @@ def _pulled_packages() -> List[_Pulled]:
             except (OSError, ValueError):
                 continue
             kind = m.deps.kind if m.deps else "vllm"
-            task = probe.TEXT_GENERATION if kind == "vllm" else None
+            task = (m.card.pipeline_tag if m.card else None) or thin_default_pipeline_tag(kind)
             capabilities = m.capabilities
         else:
             continue
@@ -2657,8 +2699,8 @@ def rm(
         "the size of the weights themselves (105 GB for FLUX.2), so this can keep a lot."
     ),
     include_weights: bool = typer.Option(
-        False, "--include-weights", help="For a container package: ALSO delete the model "
-        "weights from the HF cache. They are shared with anything else that uses them and "
+        False, "--include-weights", help="For a container or v6 package: ALSO delete the "
+        "model weights from the HF cache. They are shared with anything else that uses them and "
         "can be tens of gigabytes to re-download, so this is off by default."
     ),
 ) -> None:
@@ -2667,7 +2709,7 @@ def rm(
     For a container (v5.1) package this removes the containers, the docker image, the
     pulled manifest, both host caches (JIT kernels and converted weights) and the
     package's own snapshot in the HF cache. For a v5/v6 bundle it removes the per-model
-    venv and files.
+    venv and files; a v6 bundle's weights are in the shared HF cache, as a container's are.
 
     Weights are kept unless ``--include-weights``: they are shared with everything else on
     the host and are a pointer rather than part of the package.
@@ -2741,8 +2783,15 @@ def _rm_one(repo_id: str, entry: dict, *, keep_cache: bool, include_weights: boo
 
     install_dir = entry.get("install_dir") or entry.get("bundle_path")
     removed = False
+    weight_refs = []
     if install_dir:
         p = Path(install_dir)
+        try:  # a v6 bundle's weights live in the shared HF cache, outside the folder
+            m = Manifest.from_json((p / MANIFEST_NAME).read_text())
+            shared = runtime.uses_shared_hf_cache(p, thin=m.is_thin)
+            weight_refs = m.weight_refs if shared else []
+        except (OSError, ValueError):
+            pass
         if p.is_dir():
             shutil.rmtree(p)
             removed = True
@@ -2752,6 +2801,15 @@ def _rm_one(repo_id: str, entry: dict, *, keep_cache: bool, include_weights: boo
     else:
         typer.secho("Index entry removed; install folder was already gone.",
                     fg=typer.colors.YELLOW)
+    if weight_refs and include_weights:
+        from . import container_cli
+
+        for ref in weight_refs:
+            container_cli._purge_hf(ref.repo_id, f"weights {ref.repo_id}")
+    elif weight_refs:
+        repos = ", ".join(ref.repo_id for ref in weight_refs)
+        console.note(f"weights kept ({repos}) — shared with other models. "
+                     "--include-weights removes them too", marker="○")
 
 
 def _require_container(target: str):

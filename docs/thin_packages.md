@@ -111,8 +111,8 @@ this order. The order matters:
    does not re-resolve or clobber the empty-target build.
 
 `run.sh` wires the engine env (`LD_PRELOAD` of `_ttnncpp.so`, `TT_METAL_HOME` at the installed
-`ttnn`, `EXTRA_MODELS_DIR`, hermetic caches under the folder) and launches vLLM with
-`PYTHONPATH=$HERE` so `model.py` imports. `tt-model pull` and `serve` route a thin bundle through
+`ttnn`, `EXTRA_MODELS_DIR`, caches under the folder, HF weights in the shared HF cache) and
+launches vLLM with `PYTHONPATH=$HERE` so `model.py` imports. `tt-model pull` and `serve` route a thin bundle through
 the generated `install.sh` and `run.sh`.
 
 > **Why vLLM is built at install rather than pinned:** the plugin runs against a vLLM compiled for an *empty* device
@@ -195,6 +195,29 @@ flowchart TB
 The **model code** itself (an LLM adapter, a diffusion pipeline, or anything else) ships in the
 bundle — `extra_code/` plus `model.py` or `app.py` — rather than in `tt-model` or in a shared models
 wheel. The engine already runs it; `tt-model` only renders the install and serve scripts.
+
+## The model's task: `deps.card.pipeline_tag`
+
+A thin bundle records the Hugging Face task it serves (`text-generation`, `text-to-image`,
+`text-to-speech`, ...) in its manifest, under `deps.card` — the same `CardSpec` a v5.1 container
+package carries as `container.card`. The manifest is the one source: `package-thin` writes the
+task into the README frontmatter (`pipeline_tag:`) on push, and a pulled bundle answers it offline
+from its installed manifest (`tt-model check` picks its request from it; tools such as `tt-cli`
+read it from the same file).
+
+```bash
+tt-model package-thin me/moss-image --kind tt-dit-server --app moss_image_app:app \
+    --pipeline-tag text-to-image ...
+```
+
+- `--pipeline-tag` sets it. An authored `--readme` that already has a `pipeline_tag:` is taken as
+  the answer; a flag that contradicts it is refused, so the manifest and the card cannot disagree.
+- Omitted, it is the kind's default: `text-generation` for `vllm`. A `tt-dit-server` app has no
+  default (its API is the author's own), so `package-thin` warns that no task was recorded.
+- The value must look like a Hub task id (lowercase words joined by hyphens); it is not checked
+  against a fixed list, since the Hub adds tasks.
+- A bundle published before this field existed has no `deps.card`; readers treat that as
+  "unknown", never as "no task".
 
 ## Host prerequisites
 A Tenstorrent PCIe **card**, its **firmware and driver**, and **SFPI** (the SFPU programming

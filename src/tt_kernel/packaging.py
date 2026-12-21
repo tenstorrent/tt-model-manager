@@ -34,6 +34,7 @@ from typing import Dict, List, Optional
 from .manifest import (
     BundledPlatform,
     Capabilities,
+    CardSpec,
     Deps,
     Entrypoint,
     Manifest,
@@ -44,6 +45,8 @@ from .manifest import (
     VLLM_THIN_KINDS,
     Vllm,
     VllmOmni,
+    check_pipeline_tag,
+    thin_default_pipeline_tag,
     WEIGHTS_REVISION_ENV,
     WeightsRef,
     WheelArtifact,
@@ -808,6 +811,11 @@ def render_install_sh(manifest: Manifest) -> str:
             "offline, from the vendored wheels (reproducible, no network)" if vendored else
             "from the CPU index (deps not vendored — pass --vendor-deps for offline)"
         )
+    caches_note = (
+        "caches (run.sh points TT_CACHE_PATH/... here; HF weights go to the shared HF cache)"
+        if manifest.is_thin else "caches/weights (run.sh points HF_HOME/TT_CACHE_PATH/... here)"
+    )
+    hf_outside = ", the HF weights," if manifest.is_thin else ""
     return f"""#!/usr/bin/env bash
 # Install this self-contained TT model package into an isolated, reproducible venv (via uv).
 # Usage: ./{INSTALL_SCRIPT} [venv-path]   (default: ./venv)
@@ -815,8 +823,8 @@ def render_install_sh(manifest: Manifest) -> str:
 #
 # HERMETIC INSTALL: everything the model needs to SERVE ends up UNDER this folder — the pinned
 # interpreter (in .python/), the venv (with package contents copied in), and at serve time the
-# caches/weights (run.sh points HF_HOME/TT_CACHE_PATH/... here). After this runs, serving depends
-# on nothing outside the folder except the TT device, system libc, and the exact externally managed
+# {caches_note}. After this runs, serving depends
+# on nothing outside the folder except the TT device, system libc{hf_outside} and the exact externally managed
 # SFPI version declared by TTNN. Only THIS install step reaches the network (to fetch the interpreter
 # and, unless --vendor-deps, the pip deps).
 set -euo pipefail
@@ -921,6 +929,12 @@ def render_run_sh(manifest: Manifest) -> str:
     """
     is_dit_kind = manifest.deps is not None and manifest.deps.kind not in VLLM_THIN_KINDS
     is_omni_kind = manifest.deps is not None and manifest.deps.kind == "vllm-omni"
+    # v6 weights go in the shared HF cache so an update or a second bundle reuses them.
+    hf_home_line = (
+        'export HF_HOME="${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}"  # shared HF cache'
+        if manifest.is_thin else
+        'export HF_HOME="${HF_HOME:-$HERE/.hf}"                  # HF weights + hub cache'
+    )
     weights = manifest.weights.repo_id if manifest.weights else ""
     mesh_device = (manifest.mesh.topology if manifest.mesh and manifest.mesh.topology else "") or ""
     author_env = dict(manifest.env or {})
@@ -1134,10 +1148,11 @@ export TT_VLLM_BUILTIN_MODELS=0
 # + model registry load via entry points without it.
 export PYTHONPATH="{pythonpath_entry}:${{PYTHONPATH:-}}"   # resolves the adapter/model imports
 export MESH_DEVICE="${{MESH_DEVICE:-{mesh_device}}}"
-{chips_block}# HERMETIC RUNTIME: keep every cache/home INSIDE the folder wall, so serving writes and reads
-# nothing outside it (the ttnn tensor cache even DEFAULTS to a hard-coded /mnt/... path upstream —
-# a classic other-machine leak we must override). Each is overridable if the operator sets it.
-export HF_HOME="${{HF_HOME:-$HERE/.hf}}"                  # HF weights + hub cache
+{chips_block}# HERMETIC RUNTIME: keep every cache/home INSIDE the folder wall (a v6 bundle's HF weights excepted),
+# so serving writes and reads nothing else outside it (the ttnn tensor cache even DEFAULTS to a
+# hard-coded /mnt/... path upstream — a classic other-machine leak we must override). Each is
+# overridable if the operator sets it.
+{hf_home_line}
 export TT_CACHE_PATH="${{TT_CACHE_PATH:-$HERE/.tt_cache}}"    # ttnn weight/tensor cache
 export TT_CACHE_HOME="${{TT_CACHE_HOME:-$HERE/.tt_cache}}"    # override upstream's /mnt/... default
 export XDG_CACHE_HOME="${{XDG_CACHE_HOME:-$HERE/.cache}}"     # generic catch-all (triton, etc.)
@@ -1456,6 +1471,7 @@ def stage_thin_package(
     omni_pipeline_class: Optional[str] = None,
     omni_deploy_config: Optional[Path] = None,
     omni_common_requirements: Optional[Path] = None,
+    pipeline_tag: Optional[str] = None,
 ) -> Manifest:
     """Materialize a v6 "thin" bundle (issue #29) and return its manifest.
 
@@ -1491,6 +1507,8 @@ def stage_thin_package(
     a model registered through ``EXTRA_MODELS_DIR``. ``model_py`` may be None for this kind alone,
     since its code can arrive entirely through ``extra_code``.
 
+    ``pipeline_tag`` (the Hub task) is recorded in ``deps.card``; omitted, it is the kind's default.
+
     NOTE (draft): reflects the #29 plan; fully functional once tt-metal-models publishes so the
     ttnn/tt-metal-models pins are real. This applies to BOTH kinds equally — kind="tt-dit-server"
     unblocks the non-vLLM SERVING mechanism, not the underlying ttnn/tt-metal-models wheel
@@ -1498,6 +1516,7 @@ def stage_thin_package(
     """
     if kind not in THIN_KINDS:
         raise ValueError(f'kind={kind!r} is not supported; use one of {THIN_KINDS}.')
+    task = check_pipeline_tag(pipeline_tag) if pipeline_tag else thin_default_pipeline_tag(kind)
     if kind != "vllm-omni" and (omni_pipeline_class or omni_deploy_config
                                 or omni_common_requirements):
         raise ValueError(f'kind={kind!r} does not take vLLM-Omni options; use kind="vllm-omni".')
@@ -1704,6 +1723,7 @@ def stage_thin_package(
         kind=kind,
         app=app,
         omni=omni_spec,
+        card=CardSpec(pipeline_tag=task) if task else None,
     )
     manifest = Manifest(
         schema_version="6",
