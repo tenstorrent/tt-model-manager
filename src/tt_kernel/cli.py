@@ -913,6 +913,11 @@ def package_thin(
     if kind == "vllm-omni":
         if asgi_app:
             raise _err("--app is only used by --kind tt-dit-server; --kind vllm-omni serves vLLM.")
+        if any(v is not None for v in (max_num_seqs, block_size, max_model_len,
+                                       trace_region_bytes, tt_config_json)):
+            raise _err("run.sh does not pass --max-num-seqs/--block-size/--max-model-len/"
+                       "--trace-region-bytes/--tt-config-json for --kind vllm-omni; set stage "
+                       "settings in --omni-deploy-config.")
         if not with_vllm:
             raise _err("--kind vllm-omni runs on vLLM; drop --no-vllm.")
         if not (omni_pipeline_class or omni_deploy_config):

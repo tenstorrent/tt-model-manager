@@ -400,6 +400,23 @@ def test_vllm_kind_keeps_its_default_vllm_version(tmp_path):
     assert m.deps.vllm.version == packaging.VLLM_VERSION
 
 
+@pytest.mark.parametrize("field", ["max_num_seqs", "block_size", "max_model_len",
+                                   "trace_region_bytes", "tt_additional_config"])
+def test_omni_kind_refuses_plain_vllm_serving_knobs(tmp_path, field):
+    from tt_kernel.manifest import Resources
+
+    value = {"tt_additional_config": {"trace_region_size": 1}}.get(field, 2048)
+    with pytest.raises(ValueError, match="does not pass resources"):
+        _stage_diffusion(tmp_path, resources=Resources(**{field: value}))
+
+
+def test_omni_kind_keeps_extra_args(tmp_path):
+    from tt_kernel.manifest import Resources
+
+    _, m = _stage_diffusion(tmp_path, resources=Resources(extra_args=["--seed", "1"]))
+    assert m.resources.extra_args == ["--seed", "1"]
+
+
 _OMNI_CLI = ["package-thin", "--arch", "blackhole", "--kind", "vllm-omni",
              "--omni-pipeline-class", PIPELINE, "--weights", "o/m"]
 
@@ -418,6 +435,17 @@ def test_cli_omni_refuses_a_mismatched_vllm_wheel(tmp_path):
                                    "--vllm-wheel", str(wheel), "--out", str(tmp_path / "s")])
     assert res.exit_code != 0
     assert "is vLLM 0.25.1+empty" in res.output
+
+
+@pytest.mark.parametrize("flag, value", [
+    ("--max-num-seqs", "4"), ("--block-size", "64"), ("--max-model-len", "2048"),
+    ("--trace-region-bytes", "1000"), ("--tt-config-json", "{}"),
+])
+def test_cli_omni_refuses_plain_vllm_serving_knobs(tmp_path, flag, value):
+    res = _runner.invoke(cli.app, [*_OMNI_CLI, "--vllm-version", OMNI_VLLM, flag, value,
+                                   "--out", str(tmp_path / "s")])
+    assert res.exit_code != 0
+    assert "set stage settings in --omni-deploy-config" in " ".join(res.output.split())
 
 
 def test_cli_help_documents_the_omni_vllm_version():

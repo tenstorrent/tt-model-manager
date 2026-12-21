@@ -69,6 +69,11 @@ VLLM_COMMON_REQUIREMENTS = "vllm-common.txt"
 VLLM_OMNI_COMMON_REQUIREMENTS = "vllm-omni-common.txt"
 OMNI_DIR = "omni"
 
+# The serving knobs run.sh passes to plain vLLM. A vllm-omni bundle's run.sh does not pass them (its
+# stages are configured by the deploy config), so recording them would only mislead.
+OMNI_UNUSED_RESOURCES = ("max_num_seqs", "block_size", "max_model_len", "trace_region_bytes",
+                         "tt_additional_config")
+
 
 def _major_minor(version: str) -> List[str]:
     """``"v0.34.0+empty"`` -> ``["0", "34"]``: the part of a vLLM version vllm-omni pins to."""
@@ -1568,6 +1573,11 @@ def stage_thin_package(
         mismatch = omni_vllm_mismatch(omni_version, vllm_version, vllm_wheel)
         if mismatch:
             raise ValueError(mismatch)
+        unused = [f for f in OMNI_UNUSED_RESOURCES
+                  if resources is not None and getattr(resources, f) not in (None, {})]
+        if unused:
+            raise ValueError(f'kind="vllm-omni" run.sh does not pass resources {unused}; set stage '
+                             'settings in the omni deploy config.')
     elif kind == "vllm":
         if vllm_metadata is None:
             raise ValueError('kind="vllm" requires vllm_metadata (main_class + arch).')
