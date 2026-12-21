@@ -742,6 +742,11 @@ def render_install_sh(manifest: Manifest) -> str:
             "offline, from the vendored wheels (reproducible, no network)" if vendored else
             "from the CPU index (deps not vendored — pass --vendor-deps for offline)"
         )
+    caches_note = (
+        "caches (run.sh points TT_CACHE_PATH/... here; HF weights go to the shared HF cache)"
+        if manifest.is_thin else "caches/weights (run.sh points HF_HOME/TT_CACHE_PATH/... here)"
+    )
+    hf_outside = ", the HF weights," if manifest.is_thin else ""
     return f"""#!/usr/bin/env bash
 # Install this self-contained TT model package into an isolated, reproducible venv (via uv).
 # Usage: ./{INSTALL_SCRIPT} [venv-path]   (default: ./venv)
@@ -749,8 +754,8 @@ def render_install_sh(manifest: Manifest) -> str:
 #
 # HERMETIC INSTALL: everything the model needs to SERVE ends up UNDER this folder — the pinned
 # interpreter (in .python/), the venv (with package contents copied in), and at serve time the
-# caches/weights (run.sh points HF_HOME/TT_CACHE_PATH/... here). After this runs, serving depends
-# on nothing outside the folder except the TT device, system libc, and the exact externally managed
+# {caches_note}. After this runs, serving depends
+# on nothing outside the folder except the TT device, system libc{hf_outside} and the exact externally managed
 # SFPI version declared by TTNN. Only THIS install step reaches the network (to fetch the interpreter
 # and, unless --vendor-deps, the pip deps).
 set -euo pipefail
@@ -807,6 +812,12 @@ def render_run_sh(manifest: Manifest) -> str:
     absent — ``tt-model serve`` is the managed path, this is the raw one.
     """
     is_dit_kind = manifest.deps is not None and manifest.deps.kind != "vllm"
+    # v6 weights go in the shared HF cache so an update or a second bundle reuses them.
+    hf_home_line = (
+        'export HF_HOME="${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}"  # shared HF cache'
+        if manifest.is_thin else
+        'export HF_HOME="${HF_HOME:-$HERE/.hf}"                  # HF weights + hub cache'
+    )
     weights = manifest.weights.repo_id if manifest.weights else ""
     mesh_device = (manifest.mesh.topology if manifest.mesh and manifest.mesh.topology else "") or ""
     author_env = dict(manifest.env or {})
@@ -1010,10 +1021,11 @@ export TT_VLLM_BUILTIN_MODELS=0
 # + model registry load via entry points without it.
 export PYTHONPATH="{pythonpath_entry}:${{PYTHONPATH:-}}"   # resolves the adapter/model imports
 export MESH_DEVICE="${{MESH_DEVICE:-{mesh_device}}}"
-{chips_block}# HERMETIC RUNTIME: keep every cache/home INSIDE the folder wall, so serving writes and reads
-# nothing outside it (the ttnn tensor cache even DEFAULTS to a hard-coded /mnt/... path upstream —
-# a classic other-machine leak we must override). Each is overridable if the operator sets it.
-export HF_HOME="${{HF_HOME:-$HERE/.hf}}"                  # HF weights + hub cache
+{chips_block}# HERMETIC RUNTIME: keep every cache/home INSIDE the folder wall (a v6 bundle's HF weights excepted),
+# so serving writes and reads nothing else outside it (the ttnn tensor cache even DEFAULTS to a
+# hard-coded /mnt/... path upstream — a classic other-machine leak we must override). Each is
+# overridable if the operator sets it.
+{hf_home_line}
 export TT_CACHE_PATH="${{TT_CACHE_PATH:-$HERE/.tt_cache}}"    # ttnn weight/tensor cache
 export TT_CACHE_HOME="${{TT_CACHE_HOME:-$HERE/.tt_cache}}"    # override upstream's /mnt/... default
 export XDG_CACHE_HOME="${{XDG_CACHE_HOME:-$HERE/.cache}}"     # generic catch-all (triton, etc.)
