@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import re
 import shlex
 import shutil
@@ -25,7 +26,10 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional, Sequence
 
-from . import MANIFEST_NAME, compat, console, container, hub, localdb, oci
+from . import (
+    MANIFEST_NAME, TT_MODEL_CATALOG_TAG, TT_MODEL_SUMMARY_KEY, compat, console, container, hub,
+    localdb, oci,
+)
 from .boot_progress import BootTracker, diagnose_boot, summarize
 from .build import BuildError, build_log_path, finalize, run_build, stage
 from .container_manifest import (
@@ -246,28 +250,44 @@ def _repoint_card_quickstart(readme: Path, new_repo: str) -> bool:
 CARD_DIGEST_KEY = "card_sha256"
 
 
-def card_digest(text: str) -> str:
-    """sha256 of a card's body, blind to what tt-model itself rewrites after `package`.
+def card_digest(text: str, *, published: bool = False) -> str:
+    """sha256 of a card, blind to what tt-model itself rewrites after `package`.
 
-    That is the frontmatter (catalog tag, review keys), the Quickstart repo a
-    ``push --repo`` repoints, and the attribution block ``verify`` prepends.
+    That is the search summary and the Quickstart repo a ``push --repo`` repoints. For a
+    card read back from the Hub (``published``) it is also the catalog tag and the review
+    ``verify`` records: its frontmatter keys and the credit block those keys describe.
+    Raises ``ValueError`` on malformed frontmatter.
     """
-    if text.startswith("---\n"):
-        end = text.find("\n---", 3)
-        if end != -1:
-            text = text[end + 4:]
-    text = hub._ATTRIBUTION_RE.sub("", text)
-    text = _QUICKSTART_CMD.sub(lambda mo: mo.group(1) + "<repo>", text)
-    text = _QUICKSTART_INLINE.sub(lambda mo: mo.group(1) + "<repo>" + mo.group(2), text)
-    return hashlib.sha256(text.strip().encode()).hexdigest()
+    meta, body, *_ = hub._split_frontmatter(text)
+    meta.pop(TT_MODEL_SUMMARY_KEY, None)
+    tags = hub._existing_tags(meta)
+    if published:
+        tags.discard(TT_MODEL_CATALOG_TAG)
+        source, revision, reviewer, reviewed_at = (meta.pop(k, None) for k in hub._VERIFIED_KEYS)
+        if source and reviewer and reviewed_at:
+            credit = hub._attribution_block(str(source), revision, str(reviewer), str(reviewed_at))
+            body = body.lstrip().removeprefix(credit.strip())
+    if "tags" in meta:
+        meta["tags"] = sorted(tags)
+    body = _QUICKSTART_CMD.sub(lambda mo: mo.group(1) + "<repo>", body)
+    body = _QUICKSTART_INLINE.sub(lambda mo: mo.group(1) + "<repo>" + mo.group(2), body)
+    front = json.dumps({k: v for k, v in meta.items() if v is not None},
+                       sort_keys=True, default=str)
+    return hashlib.sha256(f"{front}\n{body.strip()}".encode()).hexdigest()
 
 
-def card_is_generated(text: Optional[str], manifest: Manifest) -> Optional[bool]:
+def card_is_generated(text: Optional[str], manifest: Manifest, *,
+                      published: bool = False) -> Optional[bool]:
     """Is ``text`` the card `package` rendered? None when the package recorded no digest."""
     recorded = (manifest.container.built or {}).get(CARD_DIGEST_KEY)
     if not recorded:
         return None
-    return text is not None and card_digest(text) == recorded
+    if text is None:
+        return False
+    try:
+        return card_digest(text, published=published) == recorded
+    except ValueError:
+        return False
 
 
 def push_container(staged_dir: str, manifest: Manifest, repo_id: str) -> None:

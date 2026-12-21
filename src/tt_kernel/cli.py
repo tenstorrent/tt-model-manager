@@ -2219,27 +2219,34 @@ def _refuse_a_listing_with_card_gaps(
     )
 
 
-def _refuse_a_hand_written_card(text: Optional[str], manifest: "Manifest", where: str,
-                                remedy: str) -> None:
+def _refuse_a_hand_written_card(text: Optional[str], manifest: "Manifest", where: str, *,
+                                published: bool) -> None:
     """Refuse a container package whose README.md is not the card `package` generated."""
     from . import container_cli
 
-    generated = container_cli.card_is_generated(text, manifest)
+    generated = container_cli.card_is_generated(text, manifest, published=published)
     if generated is None:
         console.note(
-            f"{where} was packaged by a tt-model that did not record its model card, so "
-            "the card cannot be checked against the generator",
+            "the model card cannot be checked against the generator: a tt-model that did "
+            f"not record the card packaged {where}",
             marker="!", style="warning",
         )
         return
     if generated:
         return
+    again = "push, and run `tt-model publish` again" if published else "push again"
+    if text is None:
+        raise _err(
+            f"{where} has no README.md.\n"
+            f"  → re-run `tt-model package --container`, then {again}."
+        )
     raise _err(
         f"the model card in {where} is not the one `tt-model package --container` "
         "generated.\n"
         "  Every container package carries the same generated card, so a reader finds the\n"
         "  same sections in the same place for every model. Card text goes in the `card:`\n"
-        "  block of tt-model.yaml, never straight into README.md.\n" + remedy
+        "  block of tt-model.yaml, never straight into README.md.\n"
+        f"  → move the text into `card:`, re-run `tt-model package --container`, then {again}."
     )
 
 
@@ -2317,10 +2324,7 @@ def publish(
         if (fetched.container.built or {}).get(CARD_DIGEST_KEY):
             readme = _hub(lambda: hub.fetch_readme(repo_id), repo_id, what="Inspect",
                           consequence="the repo was not made public and was not listed")
-            _refuse_a_hand_written_card(
-                readme, fetched, repo_id,
-                "  → move the text into `card:`, re-package, push, and run "
-                "`tt-model publish` again.")
+            _refuse_a_hand_written_card(readme, fetched, repo_id, published=True)
     try:
         was_private = hub.is_private(repo_id)
     except Exception as exc:  # noqa: BLE001
@@ -2938,8 +2942,7 @@ def push(
     staged_readme = out / "README.md"
     _refuse_a_hand_written_card(
         staged_readme.read_text() if staged_readme.is_file() else None, cmani, str(out),
-        "  → move the text into `card:`, then re-run `tt-model package --container` and "
-        "push again.")
+        published=False)
     local_summary: Optional[str] = None
     if staged_readme.is_file():
         try:

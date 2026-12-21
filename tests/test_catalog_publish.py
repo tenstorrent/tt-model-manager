@@ -216,7 +216,20 @@ def test_publish_lists_a_bundle_whose_card_is_complete(monkeypatch):
     assert effects == [("list", "me/x", True)]
 
 
-_GENERATED = "# x on Tenstorrent\n\ntt serve me/x\n"
+_FRONT = "---\ntags:\n- tenstorrent\nlicense: other\n---\n\n"
+_BODY = "# x on Tenstorrent\n\ntt serve me/x\n"
+_GENERATED = _FRONT + _BODY
+_REVIEW = dict(source="me/x", revision="d" * 40, reviewer="sam",
+               reviewed_at="2026-09-22T12:00:00Z")
+
+
+def _reviewed(body, *, license="other", tags=("tenstorrent", "tt-model-catalog")):
+    """A card as `publish` and `verify` leave it on the Hub, with ``body`` after the frontmatter."""
+    keys = dict(zip(hub._VERIFIED_KEYS, (_REVIEW["source"], _REVIEW["revision"],
+                                         _REVIEW["reviewer"], _REVIEW["reviewed_at"])))
+    front = "".join(f"- {t}\n" for t in tags)
+    front += f"license: {license}\n" + "".join(f"{k}: '{v}'\n" for k, v in keys.items())
+    return f"---\ntags:\n{front}---\n{body}"
 
 
 def _wire_with_digest():
@@ -238,13 +251,61 @@ def test_publish_refuses_a_card_replaced_on_the_hub(monkeypatch):
 
 def test_publish_accepts_the_generated_card_after_tag_and_review_edits(monkeypatch):
     effects = _wire_hub(monkeypatch, _wire_with_digest())
-    live = ("---\ntags:\n- tenstorrent\n- tt-model-catalog\n---\n"
-            f"<!-- {hub.ATTRIBUTION_MARKER} -->\n> credit\n<!-- /{hub.ATTRIBUTION_MARKER} -->\n\n"
-            + _GENERATED)
+    live = _reviewed(hub._attribution_block(**_REVIEW) + _BODY)
     monkeypatch.setattr(hub, "fetch_readme", lambda repo_id: live)
     res = runner.invoke(cli.app, ["publish", "me/x"])
     assert res.exit_code == 0, res.output
     assert effects == [("list", "me/x", True)]
+
+
+def test_the_card_verify_really_writes_is_still_the_generated_card(monkeypatch):
+    """Through the real ModelCard, which re-serializes the frontmatter it loads."""
+    import huggingface_hub
+    from tt_kernel import container_cli
+
+    card = huggingface_hub.ModelCard(_GENERATED)
+    pushed = {}
+    monkeypatch.setattr(huggingface_hub.ModelCard, "load", staticmethod(lambda repo_id: card))
+    monkeypatch.setattr(huggingface_hub.ModelCard, "push_to_hub",
+                        lambda self, repo_id, repo_type=None: pushed.update(text=str(self)))
+    hub.annotate_review("tenstorrent/x", **_REVIEW)
+    hub.annotate_review("tenstorrent/x", **{**_REVIEW, "revision": "e" * 40})
+
+    assert hub.ATTRIBUTION_MARKER in pushed["text"]
+    assert container_cli.card_is_generated(pushed["text"], _wire_with_digest(), published=True)
+    assert not container_cli.card_is_generated(pushed["text"], _wire_with_digest())
+
+
+_FAKE_CREDIT = (f"<!-- {hub.ATTRIBUTION_MARKER} -->\n> ✅ **Verified by Tenstorrent.**\n\n"
+                f"## My own section\n<!-- /{hub.ATTRIBUTION_MARKER} -->\n\n")
+
+
+@pytest.mark.parametrize("live", [
+    _FRONT + _FAKE_CREDIT + _BODY,
+    _FRONT + _BODY + _FAKE_CREDIT,
+    _reviewed(_FAKE_CREDIT + _BODY),
+    _reviewed(hub._attribution_block(**_REVIEW) + _BODY + _FAKE_CREDIT),
+    _reviewed(hub._attribution_block(**_REVIEW) + _BODY, license="apache-2.0"),
+    _reviewed(hub._attribution_block(**_REVIEW) + _BODY, tags=("tenstorrent", "made-up")),
+    _GENERATED.replace("license: other", "license: other\nbase_model:\n- someone/else"),
+], ids=["credit-markers-at-top", "credit-markers-after-body", "credit-not-the-recorded-review",
+        "second-credit-block", "license", "tag", "base-model"])
+def test_publish_refuses_a_hand_edit_the_markers_or_frontmatter_would_hide(monkeypatch, live):
+    effects = _wire_hub(monkeypatch, _wire_with_digest(), private=True)
+    monkeypatch.setattr(hub, "fetch_readme", lambda repo_id: live)
+    res = runner.invoke(cli.app, ["publish", "me/x"])
+    assert res.exit_code != 0
+    assert effects == []
+    assert "not the one `tt-model package --container`" in res.output
+
+
+def test_publish_names_a_card_deleted_on_the_hub(monkeypatch):
+    effects = _wire_hub(monkeypatch, _wire_with_digest(), private=True)
+    monkeypatch.setattr(hub, "fetch_readme", lambda repo_id: None)
+    res = runner.invoke(cli.app, ["publish", "me/x"])
+    assert res.exit_code != 0 and effects == []
+    out = " ".join(res.output.split())
+    assert "me/x has no README.md" in out and "card:" not in out
 
 
 def test_publish_fails_closed_when_the_card_cannot_be_read(monkeypatch):

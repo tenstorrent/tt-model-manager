@@ -49,9 +49,11 @@ Three rules make this predictable and safe:
   the manifest and records its digest in the manifest (`built.card_sha256`). `tt-model push`
   refuses a staged `README.md` that no longer matches, and `tt-model publish` refuses a repo whose
   card was replaced on the Hub. Card text goes in the `card:` block of `tt-model.yaml`; then
-  re-package. The check ignores what `tt-model` itself rewrites: the frontmatter, the Quickstart
-  repo on `push --repo`, and the reviewer credit on a verified copy. A package staged before the
-  digest existed gets a warning on `push` and no check on `publish`.
+  re-package. The digest covers the frontmatter (`license`, `base_model`, tags) and the body. It
+  ignores only what `tt-model` itself rewrites: the search summary, the Quickstart repo on
+  `push --repo`, and, on the Hub, the catalog tag and the review `verify` records (its
+  `tt_verified_*` keys and the one credit block those keys describe, at the top of the card). A
+  package staged before the digest existed gets a warning on `push` and no check on `publish`.
 - **A listing needs a card that says something.** A container package must carry
   `card.performance` and `card.limitations` to be listed — how the model performs and where it
   falls short are the two questions a stranger picking from the catalog asks, and the two only its
