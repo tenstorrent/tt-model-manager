@@ -85,7 +85,7 @@ def install_self_contained(bundle_dir: Path, venv_dir: Path) -> Path:
     """Run a self-contained bundle's ``install.sh`` to build its own venv.
 
     The generated ``install.sh`` creates ``venv_dir`` and installs the engine — for v5, the shipped
-    wheels (the author's ttnn + empty-target vLLM + plugin); for v6, ttnn/tt-metal-models from the
+    wheels (the author's ttnn + empty-target vLLM + plugin); for v6, ttnn from the
     index plus the empty-target vLLM build and the plugin/ops wheels. Returns the venv's python.
     Raises CalledProcessError on failure. This is the "install the platform" step that makes a
     package need only a card + firmware.

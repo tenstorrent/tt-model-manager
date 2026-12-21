@@ -28,12 +28,10 @@ There are two roles:
 - **Docker 25 or newer** (`docker version`), with the daemon running and your user in the
   `docker` group so it works without `sudo`. Earlier versions do not emit an OCI layout from
   `docker save`; installing `skopeo` is an alternative.
-- `tt-model` installed. It is **not on PyPI**; install it from a clone:
-  ```bash
-  git clone https://github.com/tenstorrent/tt-model-manager && cd tt-model-manager
-  python -m venv .venv && source .venv/bin/activate
-  pip install -e .
-  ```
+- `tt-model` installed. A consumer can use the Tenstorrent CLI (`tt`): `uv tool install tenstorrent`,
+  then `tt update`, and run `tt model <command>` and `tt serve` in place of `tt-model <command>`.
+  A producer installs from a clone: Step 1 imports `tt_kernel` and Step 2b serves a local
+  manifest path, and `tt` does neither.
   There is nothing else to provision on the host. No `ttnn`, TT-Metalium, or vLLM is needed
   outside the image, and none on the host is touched. See the [README](../README.md#install).
 - Authenticated to HF for push and pull of private repos, either with `tt-model login` or:

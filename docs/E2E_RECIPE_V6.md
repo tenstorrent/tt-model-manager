@@ -33,7 +33,7 @@ A v6 bundle is four layers. Each has one right answer:
   constraints.txt              fully resolved pins for every install step
   wheels/
     <model>_ops-*.whl          custom kernels via ttnn.generic_op — only if you need any
-    tt_transformers-*.whl      TOOLING ONLY, no models/ (until tt-transformers publishes to PyPI)
+    tt_transformers-*.whl      TOOLING ONLY, no models/
     vllm_tt_plugin-*.whl
     vllm-*+empty-*.whl         prebuilt empty-target vLLM
   vllm_models/<name>/vllm_metadata.json
@@ -46,12 +46,11 @@ A v6 bundle is four layers. Each has one right answer:
 | engine | **stock `ttnn` from PyPI** | ship a forked or custom-built `ttnn` (a `+local` version tag is the tell) |
 | custom kernels | a **`generic_op` wheel** (`--ops-wheel`) | compile kernels into `ttnn` |
 | tooling | **tt-transformers, tooling only** | contribute your model *into* tt-transformers |
-| model code | **inside the bundle** (`--extra-code`) | pin a whole-`models/`-tree wheel (such as `tt-metal-models`) to run one model |
+| model code | **inside the bundle** (`--extra-code`) | pin a whole-`models/`-tree wheel to run one model |
 | dependency safety | **`--constraints`** with fully resolved pins | rely on index order, or put `--extra-index-url` in `requirements.txt` |
 | capabilities | **`--tool-parser` / `--reasoning-parser`** | leave them unset |
 
-**Why the model ships in the bundle.** tt-transformers is becoming the tooling needed to run models,
-with the models themselves living elsewhere. Pinning a wheel of the whole `models/` tree to run one
+**Why the model ships in the bundle.** A bundle uses tt-transformers as tooling only. Pinning a wheel of the whole `models/` tree to run one
 model ships every other model's code with yours (thousands of files to run a few dozen) and
 couples your bundle to all of it. Your model depends on tt-transformers' **tooling API** only —
 in practice `modules.lightweightmodule`, `sampling`, `tensor_utils`, `device_utils`, and
@@ -70,12 +69,9 @@ hides the same kernels inside a ~90 MB `ttnn` and declares no custom surface at 
 - A Tenstorrent card with firmware and driver installed (`/dev/tenstorrent/*` present).
 - SFPI (the SFPU programming interface compiler), an externally managed host dependency. See
   [thin_packages.md](thin_packages.md#host-prerequisites).
-- `tt-model` installed. It is **not on PyPI**; install it from a clone:
-  ```bash
-  git clone https://github.com/tenstorrent/tt-model-manager && cd tt-model-manager
-  python -m venv .venv && source .venv/bin/activate
-  pip install -e .
-  ```
+- `tt-model` installed. Use the Tenstorrent CLI (`tt`): `uv tool install tenstorrent`, then
+  `tt update`. With it, run `tt model <command>` and `tt serve` in place of
+  `tt-model <command>`. Install from a clone only to develop `tt-model` itself.
   There is nothing else to provision on the host. Each bundle builds its **own** per-model venv
   from what it pins, so any `ttnn` or vLLM on the host is not required and is not touched. See
   the [README](../README.md#install).

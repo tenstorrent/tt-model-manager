@@ -2,11 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
 """Tests for v6 "thin" bundles (issue #29): the per-model venv is built from pip dependency pins
-(ttnn / TTTv2 / models wheel) + optional generic_op wheels, not from embedded platform wheels.
+(stock ttnn) + optional generic_op wheels, not from embedded platform wheels.
 No hardware, no network — staging + rendering + compat rules only.
-
-DRAFT: this reflects the #29 plan; the bundle becomes fully installable once TTTv2 and the models
-wheel are published so requirements can pin real versions.
 """
 
 import json
@@ -64,12 +61,11 @@ def test_thin_layout_and_manifest(tmp_path):
     assert m2.is_thin and m2.deps.python == "3.12"
 
 
-def test_thin_default_requirements_template_has_todo_pins(tmp_path):
+def test_thin_default_requirements_template_pins_stock_ttnn(tmp_path):
     staged, _ = _stage_thin(tmp_path)
     req = (staged / "requirements.txt").read_text()
-    assert "ttnn>=0.77" in req                       # engine resolves from PyPI today
-    assert "tt-metal-models" in req                  # the models wheel (incl. tt_transformers)
-    assert "tt-metal#54478" in req                   # tracks the upstream packaging PR (#29 M0)
+    assert "ttnn>=0.77" in req                       # engine resolves from PyPI
+    assert "tt-metal-models" not in req and "TODO" not in req
     assert "SFPI" in req and "NOT listed" in req     # SFPI is an external box dep
     # vLLM must NOT be a pin here — it's the empty-target build done by install.sh; the plugin ships
     # as a bundled wheel. A resolvable `vllm` pin would clobber the empty build with the CUDA wheel.
@@ -154,7 +150,7 @@ def test_thin_install_sh_builds_venv_from_pins(tmp_path):
     assert 'UV_PYTHON_BIN_DIR="$HERE/.python/bin"' in inst
     assert 'UV_CACHE_DIR="$HERE/.uv-cache"' in inst
     assert "-r \"$HERE/requirements.txt\"" in inst   # installs from the pins
-    assert "--no-index" not in inst                  # thin pulls ttnn/TTTv2 from the index
+    assert "--no-index" not in inst                  # thin pulls ttnn from the index
     assert "wheels/" not in inst                     # no embedded platform wheels
 
 
@@ -314,7 +310,7 @@ def test_thin_ships_plugin_and_ops_as_wheels_by_path(tmp_path):
 
 def test_thin_models_wheel_is_installed_by_exact_path(tmp_path):
     # The staged wheel must win even when an index carries the same package version.
-    mw = tmp_path / "tt_metal_models-0.77.0-py3-none-any.whl"; mw.write_bytes(b"PK\x03\x04")
+    mw = tmp_path / "model_library-0.77.0-py3-none-any.whl"; mw.write_bytes(b"PK\x03\x04")
     staged, m = _stage_thin(tmp_path, models_wheels=[mw])
     assert m.deps.models_wheels == [f"wheels/{mw.name}"]
     assert m.deps.wheels == []
@@ -517,14 +513,12 @@ def _plain(text: str) -> str:
     return " ".join(text.replace("│", " ").replace("─", " ").split())
 
 
-def test_cli_package_thin_is_marked_beta_and_unsupported(tmp_path):
-    # v6 thin is a draft format: the CLI must say so both in `--help` (so it is visible before
-    # anyone runs it) and on every run (so a staged bundle is never mistaken for supported output).
+def test_cli_package_thin_is_not_marked_beta_or_unsupported(tmp_path):
     top = _plain(_runner.invoke(cli.app, ["--help"]).output)
-    assert "BETA" in top.split("package-thin", 1)[1][:120]
+    assert "BETA" not in top.upper()
 
-    cmd_help = _plain(_runner.invoke(cli.app, ["package-thin", "--help"]).output)
-    assert "BETA" in cmd_help and "NOT SUPPORTED" in cmd_help.upper()
+    cmd_help = _plain(_runner.invoke(cli.app, ["package-thin", "--help"]).output).upper()
+    assert "BETA" not in cmd_help and "NOT SUPPORTED" not in cmd_help
 
     model_py = tmp_path / "model.py"
     model_py.write_text("class C: pass\n")
@@ -534,7 +528,5 @@ def test_cli_package_thin_is_marked_beta_and_unsupported(tmp_path):
         "--out", str(tmp_path / "staged"),
     ])
     assert res.exit_code == 0, res.output
-    assert "package-thin is BETA and not supported" in _plain(res.output)
-    # It points at the v5.1 container path, not the legacy v5 fat bundle.
-    assert "tt-model package --container" in _plain(res.output)
-    assert "v5 self-contained" not in _plain(res.output)
+    out = _plain(res.output).upper()
+    assert "BETA" not in out and "NOT SUPPORTED" not in out

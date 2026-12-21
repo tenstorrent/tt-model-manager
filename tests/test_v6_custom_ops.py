@@ -139,7 +139,7 @@ def test_imported_top_level_on_a_syntax_error_is_empty(tmp_path):
 
 def test_models_wheel_passed_as_ops_wheel_is_not_recorded(tmp_path):
     """A tt-metal models wheel (top-level `models`) must not match `from models...` as a custom op."""
-    ow = _wheel(tmp_path / "tt_metal_models-0.1-py3-none-any.whl", top_level=["models"])
+    ow = _wheel(tmp_path / "model_library-0.1-py3-none-any.whl", top_level=["models"])
     _staged, m = _stage(tmp_path, model_src="from models.tt_transformers import x\nclass M: pass\n",
                         extra_wheels=[ow])
     assert m.deps.custom_ops == []

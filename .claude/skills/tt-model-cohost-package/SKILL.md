@@ -71,8 +71,8 @@ member next to a reference neighbour). Neither is in the tt-cohost commit `packa
 ## Step 5 — Publish
 
 - The card generates the member table: each member's port, its API and the `model` value a
-  client sends, then the status port. A follow-up adds each member's KV cap and max length; until
-  it lands, state them in `limitations`.
+  client sends, then the status port. It does not carry each member's KV cap and max length:
+  state them in `limitations`.
 - You write the rest in the manifest's `card:` block. `performance` and `limitations` are required,
   or a listing is refused: the models take turns; the measured throughput and ready time; the
   measured budgets and the fit hooks' effect; each model's own license (and gated weights, which

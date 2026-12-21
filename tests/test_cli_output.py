@@ -409,7 +409,7 @@ def test_package_thin_report_is_plain_when_piped(tmp_path):
     out = res.stdout + res.stderr
     assert not ANSI.search(out)
     assert "✓ staged v6 thin bundle" in out
-    assert "! requirements.txt has TODO pins" in out
+    assert "TODO" not in out
     assert "○ no push target — staged only" in out
 
 

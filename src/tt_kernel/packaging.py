@@ -615,7 +615,7 @@ def render_install_sh(manifest: Manifest) -> str:
     # --link-mode=copy: copy wheel contents INTO the venv instead of hardlinking them from uv's
     # global cache — the installed folder must not depend on anything outside its own wall.
     if manifest.deps is not None:
-        # v6 "thin": build the venv from pip dependency pins (ttnn / tt-metal-models, listed in
+        # v6 "thin": build the venv from pip dependency pins (stock ttnn, listed in
         # requirements) + a separate empty-target vLLM build + bundled wheels (the vllm-tt-plugin and
         # the model's generic_op wheel) installed by path. No embedded platform wheels, no metal tree.
         # (SFPI is an external box dep, not installed here.) The order is load-bearing — see below.
@@ -626,8 +626,7 @@ def render_install_sh(manifest: Manifest) -> str:
             '${TT_MODEL_CONSTRAINTS_ARGS[@]+"${TT_MODEL_CONSTRAINTS_ARGS[@]}"}'
         )
         steps: List[str] = []
-        # (1) Engine + models FIRST: ttnn (bundles the tt-metal runtime) and, once published,
-        # tt-metal-models. This establishes torch + numpy<2 in the venv before vLLM's deps resolve.
+        # (1) Engine FIRST: ttnn (bundles the tt-metal runtime). This establishes torch + numpy<2 in the venv before vLLM's deps resolve.
         # Install qualified model-library wheels by path in the same transaction as their declared
         # requirements so an index artifact with the same version cannot replace the tested bytes.
         req_find_links = f'--find-links "$HERE/{d.wheels_dir}" ' if d.wheels_dir else ""
@@ -687,7 +686,7 @@ def render_install_sh(manifest: Manifest) -> str:
         for stmt in d.verify:
             steps.append(f'{verify_pp}"$VENV/bin/python" -c {shlex.quote(stmt)}')
         install = "\n".join(steps)
-        deps_note = "v6 thin: ttnn/tt-metal-models (index) + empty-target vLLM + plugin/ops wheels (by path)"
+        deps_note = "v6 thin: ttnn (index) + empty-target vLLM + plugin/ops wheels (by path)"
     else:
         b = manifest.bundled
         pyver = (b.python if b and b.python else "3.12")
@@ -966,7 +965,7 @@ export MODEL_WEIGHTS_DIR="$resolved_hf_model"
         # quotes cleanly — one argv token when this string is spliced into the CMD=() array below.
         serving_args.extend(["--additional-config", json.dumps({"tt": tt_cfg})])
     # PYTHONPATH: a v5 fat bundle embeds the modified metal tree at metal/; a v6 thin bundle gets
-    # tt_transformers/TTTv2 from the installed wheels and only needs its own model.py on the path
+    # tt_transformers from the installed wheels and only needs its own model.py on the path
     # (bundle root, or deps.model_dir). This is the one serve-time difference between the regimes.
     if manifest.deps is not None:
         md = (manifest.deps.model_dir or ".").strip("/")
@@ -1278,20 +1277,12 @@ def stage_package(
     return manifest
 
 
-# Placeholder requirements for a v6 thin bundle when the author doesn't supply one. Reflects the
-# issue #29 plan exactly; the not-yet-published deps are commented TODOs the lab uncomments/pins
-# once TTTv2 and the models wheel land (M0).
+# Placeholder requirements for a v6 thin bundle when the author doesn't supply one.
 _THIN_REQUIREMENTS_TEMPLATE = """\
 # v6 thin bundle — per-model venv dependency pins (see issue #29).
 # SFPI + firmware are EXTERNAL box deps (installer-managed) and are NOT listed here.
 #
-# The models tree (incl. tt_transformers) is packaged as `tt-metal-models`, which pins ttnn
-# exactly (tt-metal-models==X => ttnn==X). In progress upstream: tenstorrent/tt-metal#54478
-# (pip/apt/dnf). Once published, this ONE pin pulls the matching ttnn transitively:
-# tt-metal-models==<X>     # TODO: pin once published (#29 M0 / tt-metal#54478)
-#
-ttnn>=0.77                 # engine (PyPI today; bundles the tt-metal runtime). Until tt-metal-models
-                           # lands you pin ttnn directly; after, tt-metal-models pulls the exact ttnn.
+ttnn>=0.77                 # engine (from PyPI; bundles the tt-metal runtime)
 #
 # vLLM is NOT pinned here. It is stock upstream vLLM built with VLLM_TARGET_DEVICE=empty and is
 # installed by install.sh in its own ordered step (mirroring tenstorrent/vllm-tt-plugin's
@@ -1316,18 +1307,12 @@ numpy>=1.24.4,<2
 
 # Template for a kind="tt-dit-server" thin bundle with no author-supplied --requirements: the same
 # base HTTP stack the v5.1 container schema's TtDitServerLauncher.DEFAULT_PACKAGES ships, plus a
-# TODO placeholder for the model's own deps — mirroring _THIN_REQUIREMENTS_TEMPLATE's own shape.
+# placeholder for the model's own deps — mirroring _THIN_REQUIREMENTS_TEMPLATE's own shape.
 _THIN_DIT_REQUIREMENTS_TEMPLATE = """\
 # v6 thin bundle, kind="tt-dit-server" — per-model venv dependency pins (see issue #29).
 # SFPI + firmware are EXTERNAL box deps (installer-managed) and are NOT listed here.
 #
-# The models tree (incl. tt_transformers) is packaged as `tt-metal-models`, which pins ttnn
-# exactly (tt-metal-models==X => ttnn==X). In progress upstream: tenstorrent/tt-metal#54478
-# (pip/apt/dnf). Once published, this ONE pin pulls the matching ttnn transitively:
-# tt-metal-models==<X>     # TODO: pin once published (#29 M0 / tt-metal#54478)
-#
-ttnn>=0.77                 # engine (PyPI today; bundles the tt-metal runtime). Until tt-metal-models
-                           # lands you pin ttnn directly; after, tt-metal-models pulls the exact ttnn.
+ttnn>=0.77                 # engine (from PyPI; bundles the tt-metal runtime)
 #
 # No tokens/KV-cache/continuous batching for this kind, so no vLLM step — run.sh serves `app`
 # directly with uvicorn. Base HTTP stack (matches launchers.TtDitServerLauncher.DEFAULT_PACKAGES —
@@ -1379,13 +1364,13 @@ _EXACT_PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*===?\s*([^\s;,#]+)")
 
 
 def pinned_ttnn_version(requirements_text: str) -> Optional[str]:
-    """The exact ttnn version a requirements file pins (``ttnn==X``, else ``tt-metal-models==X``)."""
+    """The exact ttnn version a requirements file pins (``ttnn==X``)."""
     pins: Dict[str, str] = {}
     for line in requirements_text.splitlines():
         m = _EXACT_PIN.match(line.split("#", 1)[0].strip())
         if m:
             pins[re.sub(r"[-_.]+", "-", m.group(1).lower())] = m.group(2)
-    return pins.get("ttnn") or pins.get("tt-metal-models")
+    return pins.get("ttnn")
 
 
 def stage_thin_package(
@@ -1425,7 +1410,7 @@ def stage_thin_package(
 ) -> Manifest:
     """Materialize a v6 "thin" bundle (issue #29) and return its manifest.
 
-    Ships: ``model.py`` (the runner), a ``requirements.txt`` of index pins (ttnn / tt-metal-models),
+    Ships: ``model.py`` (the runner), a ``requirements.txt`` of index pins (stock ttnn),
     the ``vllm_metadata.json`` (EXTRA_MODELS_DIR contract), generated ``install.sh``/``run.sh``, and
     — in ``wheels/`` — the **bundled wheels installed by path**: the ``vllm-tt-plugin``
     (``--plugin-wheel``, the vLLM integration) and any ``generic_op`` custom-op wheels
@@ -1439,7 +1424,7 @@ def stage_thin_package(
     author bundles a pinned copy. Pass ``vllm_wheel`` to ship a prebuilt empty-target wheel (stock
     vLLM built empty) for a hermetic install instead of building from source. ``with_vllm=False``
     packages a non-vLLM model (no vLLM step). NO embedded ttnn wheel, NO metal tree —
-    ttnn/tt-metal-models resolve from the index at install. Weights stay a pointer.
+    ttnn resolves from the index at install. Weights stay a pointer.
 
     ``kind="vllm"`` (the default) is everything above. ``kind="tt-dit-server"`` packages a model
     with no tokens/KV-cache/continuous batching instead: no ``vllm_metadata.json``, no
@@ -1451,11 +1436,6 @@ def stage_thin_package(
     author-supplied version of one of them wins, a missing one is appended.
 
     ``pipeline_tag`` (the Hub task) is recorded in ``deps.card``; omitted, it is the kind's default.
-
-    NOTE (draft): reflects the #29 plan; fully functional once tt-metal-models publishes so the
-    ttnn/tt-metal-models pins are real. This applies to BOTH kinds equally — kind="tt-dit-server"
-    unblocks the non-vLLM SERVING mechanism, not the underlying ttnn/tt-metal-models wheel
-    publish this whole schema is still waiting on.
     """
     if kind not in THIN_KINDS:
         raise ValueError(f'kind={kind!r} is not supported; use one of {THIN_KINDS}.')
@@ -1517,7 +1497,7 @@ def stage_thin_package(
         _normalize_staged_symlinks(staged / EXTRA_CODE_DIR)
         extra_code_rel = EXTRA_CODE_DIR
 
-    # requirements.txt: the author's index pins, or a #29 template with TODO lines to fill —
+    # requirements.txt: the author's index pins, or a template —
     # kind="tt-dit-server" gets its own template (base HTTP stack instead of vLLM notes), and an
     # author-supplied file for that kind still gets the base HTTP stack merged in (name-deduped —
     # an explicit pin wins), matching TtDitServerLauncher's own DEFAULT_PACKAGES filtering.
@@ -1545,7 +1525,7 @@ def stage_thin_package(
 
     # Bundled wheels -> wheels/, installed BY PATH: the vllm-tt-plugin (the vLLM integration — we
     # ship no custom vLLM fork), then any generic_op custom-op wheels. These are the things not on a
-    # pinnable index; ttnn/tt-metal-models still come from requirements.txt.
+    # pinnable index; ttnn still comes from requirements.txt.
     deps_wheels: List[str] = []
     ordered = [w for w in (plugin_wheel, *(extra_wheels or [])) if w is not None]
     if ordered:
