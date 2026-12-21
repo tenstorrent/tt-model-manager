@@ -3405,3 +3405,97 @@ def test_serve_prefers_a_later_v6_install_over_a_stale_pulled_container(tmp_path
     assert res.exit_code == 0, res.output
     assert served == ["org/x"]
     assert container_cli.resolve_target("org/x") is None
+
+
+# -- the generated-card gate on push ---------------------------------------------------
+# `package` records a digest of the card it rendered; `push` refuses a README.md that no
+# longer matches it, before anything is uploaded.
+
+
+def _staged_with_generated_card(tmp_path, body="# my-model on Tenstorrent\n\ntt serve raahem/qwen\n"):
+    out = _staged(tmp_path)
+    mpath = out / "tt_kernel_manifest.json"
+    raw = json.loads(mpath.read_text())
+    card = "---\ntags:\n- tenstorrent\nlicense: other\n---\n\n" + body
+    raw["container"]["built"]["card_sha256"] = container_cli.card_digest(card)
+    mpath.write_text(json.dumps(raw))
+    (out / "README.md").write_text(card)
+    return out
+
+
+def test_push_refuses_a_hand_written_card(tmp_path, monkeypatch):
+    order = _push_hub(monkeypatch, listed=False)
+    out = _staged_with_generated_card(tmp_path)
+    (out / "README.md").write_text("# my own card\n")
+    res = runner.invoke(cli.app, ["push", str(out)])
+    assert res.exit_code != 0
+    assert order == []
+    assert "not the one `tt-model package --container`" in res.output
+    assert "card:" in res.output
+
+
+def test_push_refuses_a_package_whose_card_was_deleted(tmp_path, monkeypatch):
+    order = _push_hub(monkeypatch, listed=False)
+    out = _staged_with_generated_card(tmp_path)
+    (out / "README.md").unlink()
+    res = runner.invoke(cli.app, ["push", str(out)])
+    assert res.exit_code != 0 and order == []
+    said = " ".join(res.output.split())
+    assert "has no README.md" in said and "card:" not in said
+
+
+_CREDIT = (f"<!-- {hub.ATTRIBUTION_MARKER} -->\n> ✅ **Verified by Tenstorrent.**\n\n"
+           f"## My own section\n<!-- /{hub.ATTRIBUTION_MARKER} -->\n\n")
+
+
+@pytest.mark.parametrize("edit", [
+    lambda t: t.replace("# my-model", _CREDIT + "# my-model"),
+    lambda t: t + "\n" + _CREDIT,
+    lambda t: t.replace("license: other", "license: apache-2.0"),
+    lambda t: t.replace("- tenstorrent", "- tenstorrent\n- tt-model-catalog"),
+    lambda t: t.replace("license: other", "license: other\ntt_verified_source: me/x"),
+    lambda t: t.replace("---\n\n", "---\n---\n", 1).replace("tags:", "tags: [", 1),
+], ids=["credit-markers-at-top", "credit-markers-at-end", "license", "catalog-tag",
+        "review-key", "malformed-frontmatter"])
+def test_push_refuses_a_hand_edit_the_markers_or_frontmatter_would_hide(tmp_path, monkeypatch, edit):
+    order = _push_hub(monkeypatch, listed=False)
+    out = _staged_with_generated_card(tmp_path)
+    readme = out / "README.md"
+    readme.write_text(edit(readme.read_text()))
+    res = runner.invoke(cli.app, ["push", str(out)])
+    assert res.exit_code != 0
+    assert order == []
+
+
+def test_a_summary_push_embeds_is_still_the_generated_card(tmp_path):
+    out = _staged_with_generated_card(tmp_path)
+    m = container_cli.is_package_dir(out)
+    hub.embed_summary_in_readme(out / "README.md", "a remote summary")
+    assert container_cli.card_is_generated((out / "README.md").read_text(), m) is True
+
+
+def test_push_accepts_the_generated_card(tmp_path, monkeypatch):
+    order = _push_hub(monkeypatch, listed=False)
+    res = runner.invoke(cli.app, ["push", str(_staged_with_generated_card(tmp_path))])
+    assert res.exit_code == 0, res.output
+    assert order == ["create", "upload"]
+
+
+def test_a_repointed_quickstart_is_still_the_generated_card(tmp_path, monkeypatch):
+    monkeypatch.setattr(hub, "push_large_folder", lambda *a, **k: None)
+    out = _staged_with_generated_card(tmp_path)
+    m = container_cli.is_package_dir(out)
+    container_cli.push_container(str(out), m, "other/repo")
+    text = (out / "README.md").read_text()
+    assert "tt serve other/repo" in text
+    assert container_cli.card_is_generated(text, m) is True
+
+
+def test_push_only_warns_for_a_package_that_recorded_no_card_digest(tmp_path, monkeypatch):
+    order = _push_hub(monkeypatch, listed=False)
+    res = runner.invoke(cli.app, ["push", str(_staged(tmp_path))])
+    assert res.exit_code == 0, res.output
+    assert order == ["create", "upload"]
+    said = " ".join(res.output.split())
+    assert "! the model card cannot be checked against the generator" in said
+
