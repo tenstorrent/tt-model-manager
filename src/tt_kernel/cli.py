@@ -47,7 +47,9 @@ from .manifest import (
     Mesh,
     Resources,
     WeightsRef,
+    check_pipeline_tag,
     compare,
+    thin_default_pipeline_tag,
 )
 
 def _did_you_mean(argv: List[str]) -> Optional[str]:
@@ -737,7 +739,7 @@ def package(
 
 # ------------------------------------------------------------------- package-thin (v6)
 @app.command(name="package-thin", rich_help_panel="Publish models",
-             short_help="[BETA — unsupported] Package a v6 thin bundle (model.py + pip pins).")
+             short_help="Package a v6 thin bundle (model.py + pip pins).")
 def package_thin(
     repo_id: Optional[str] = typer.Argument(None, help="HF target namespace/name (omit + --out to stage only)."),
     model_py: str = typer.Option(..., "--model-py", help="Path to the model.py / run.py runner."),
@@ -750,7 +752,7 @@ def package_thin(
         None, "--app", help='"module:attribute" ASGI target run.sh serves with uvicorn. '
         'Required for --kind tt-dit-server; not used by --kind vllm.'),
     requirements: Optional[str] = typer.Option(
-        None, "--requirements", help="requirements.txt of pip pins (ttnn/TTTv2/models wheel). "
+        None, "--requirements", help="requirements.txt of pip pins (stock ttnn and the model's deps). "
         "Omitted => a #29 template with TODO pins for the not-yet-published wheels."),
     constraints: Optional[str] = typer.Option(
         None, "--constraints", help="Optional fully resolved constraints file applied to every "
@@ -816,6 +818,12 @@ def package_thin(
         None, "--tt-config-json", help='JSON object merged into --additional-config {"tt": ...}.'),
     env: Optional[List[str]] = typer.Option(None, "--env", help="KEY=VALUE serving env (repeatable)."),
     readme: Optional[str] = typer.Option(None, "--readme", help="Authored model card staged verbatim as README.md."),
+    pipeline_tag: Optional[str] = typer.Option(
+        None, "--pipeline-tag", help="The Hugging Face task the model serves (text-generation, "
+        "text-to-image, text-to-speech, ...). Recorded in the manifest's card and written to "
+        "the README frontmatter, so the Hub, `check`, and tools reading the pulled bundle agree. "
+        "Default: an authored --readme's pipeline_tag, else the kind's (text-generation for "
+        "vllm; none for tt-dit-server, whose task only you know)."),
     provenance: Optional[str] = typer.Option(
         None, "--provenance", help="JSON object staged verbatim as PROVENANCE.json."),
     name: Optional[str] = typer.Option(None, "--name"),
@@ -831,26 +839,11 @@ def package_thin(
         False, "--publish", help="Also list the pushed repo in the community catalog. Implies --public "
         "(the catalog is a public index); use --public alone to make the repo public but NOT listed."),
 ) -> None:
-    """BETA — NOT SUPPORTED. Package a v6 THIN bundle (issue #29): ship ``model.py`` + pip
-    dependency pins (ttnn / TTTv2 / models wheel) + optional ``generic_op`` wheels. The per-model
+    """Package a v6 THIN bundle (issue #29): ship ``model.py`` + pip
+    dependency pins (stock ttnn) + optional ``generic_op`` wheels. The per-model
     venv is built from those pins at install — NOT from an embedded ttnn wheel or a metal tree.
     Weights stay a pointer; SFPI is an external box dep.
-
-    This command is beta and unsupported: the v6 thin format is still a draft, its flags and
-    on-disk layout may change without notice, and bundles it produces are not guaranteed to
-    install or serve. Use ``tt-model package --container`` (v5.1 container) for supported packaging.
-
-    DRAFT (reflects the plan): fully installable once TTTv2 + the models wheel publish so the pins are
-    real; until then the generated requirements.txt carries TODO pins for those two (ttnn already
-    resolves from PyPI).
     """
-    console.console.print(console.notice_panel(
-        "[warning]package-thin is BETA and not supported[/warning]",
-        ["[muted]The v6 thin format is a draft: flags and layout may change without notice,[/muted]",
-         "[muted]and the bundles it produces are not guaranteed to install or serve.[/muted]",
-         "",
-         "[muted]supported path:  tt-model package --container tt-model.yaml  (v5.1)[/muted]"],
-    ))
     if publish and private is True:  # explicit --private contradicts --publish
         raise _err("--publish and --private conflict: a catalog listing is public by definition. "
                    "Use --publish alone (it makes the repo public), or --public without --publish "
@@ -950,6 +943,23 @@ def package_thin(
         if path is not None and not path.is_file():
             raise _err(f"{label} {str(path)!r} is not a file.")
     bundle_name = name or (repo_id.split("/")[-1] if repo_id else model_path.stem)
+    # The manifest's card is the task's one source; an authored README must agree with it.
+    task: Optional[str] = None
+    if pipeline_tag:
+        try:
+            task = check_pipeline_tag(pipeline_tag)
+        except ValueError as exc:
+            raise _err(f"--pipeline-tag: {exc}")
+    readme_task = hub.pipeline_tag_of_readme(readme_path) if readme_path else None
+    if readme_task:
+        try:
+            readme_task = check_pipeline_tag(readme_task)
+        except ValueError as exc:
+            raise _err(f"{readme_path}: {exc}")
+        if task and task != readme_task:
+            raise _err(f"--pipeline-tag {task} contradicts {readme_path.name}'s pipeline_tag "
+                       f"{readme_task}; give one (the manifest and the card must agree).")
+        task = task or readme_task
 
     if out:
         staged = Path(out).expanduser()
@@ -972,7 +982,7 @@ def package_thin(
         vllm_version=vllm_version, with_vllm=with_vllm,
         weights=weights_block, device_count=device_count, mesh=mesh, env=env_map,
         resources=resources, capabilities=capabilities, readme=readme_path,
-        provenance=provenance_path, python_version=python_version,
+        provenance=provenance_path, python_version=python_version, pipeline_tag=task,
         tt_metal_version=(
             tt_metal_version
             or packaging.pinned_ttnn_version(Path(requirements).expanduser().read_text()
@@ -1016,6 +1026,13 @@ def package_thin(
         console.note(f"serves: {manifest.deps.app}  (uvicorn, kind={manifest.deps.kind})")
     if manifest.weights:
         console.note(f"weights (pointer): {manifest.weights.repo_id}", marker="•")
+    card_task = manifest.card.pipeline_tag if manifest.card else None
+    if card_task:
+        console.note(f"task: {card_task}", marker="•")
+    else:
+        console.note(f"no task recorded: --kind {kind} has no default; pass --pipeline-tag "
+                     "(e.g. text-to-image) so the Hub and tools know what the model does.",
+                     marker="!", style="warning")
     if requirements is None:
         console.note("requirements.txt has TODO pins for TTTv2 + the models wheel (issue #29 M0) — "
                      "edit them once those wheels publish.", marker="!", style="warning")
@@ -1032,6 +1049,12 @@ def package_thin(
         except ValueError as exc:
             raise _err(f"Cannot update {staged_readme}: {exc}")
         local_readme_summary = summary_text
+    # Only a stated task rewrites an authored README; a kind's default leaves it byte-identical.
+    if task and staged_readme.is_file():
+        try:
+            hub.embed_pipeline_tag_in_readme(staged_readme, task)
+        except ValueError as exc:
+            raise _err(f"Cannot update {staged_readme}: {exc}")
     if repo_id is None:
         console.note("no push target — staged only")
         return
@@ -1061,9 +1084,11 @@ def package_thin(
     if prev_summary:
         console.note(f"kept the summary for {repo_id}", marker="•")
     summary_for_tag = summary_text if not staged_readme.is_file() else None
+    # Without a staged README, the card edit carries the task.
+    task_for_tag = card_task if not staged_readme.is_file() else None
     try:
-        if summary_for_tag:
-            hub.tag_repo(repo_id, tags, summary=summary_for_tag)
+        if summary_for_tag or task_for_tag:
+            hub.tag_repo(repo_id, tags, summary=summary_for_tag, pipeline_tag=task_for_tag)
         else:
             hub.tag_repo(repo_id, tags)
     except Exception as exc:  # tagging is best-effort
@@ -1816,7 +1841,7 @@ def _pulled_packages() -> List[_Pulled]:
             except (OSError, ValueError):
                 continue
             kind = m.deps.kind if m.deps else "vllm"
-            task = probe.TEXT_GENERATION if kind == "vllm" else None
+            task = (m.card.pipeline_tag if m.card else None) or thin_default_pipeline_tag(kind)
             capabilities = m.capabilities
         else:
             continue

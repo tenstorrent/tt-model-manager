@@ -101,7 +101,7 @@ described in [publishing.md](publishing.md#how-compatibility-is-checked).
 
 ```bash
 tt-model package      --container tt-model.yaml     # build a v5.1 container package (stages a dir)
-tt-model package-thin you/mymodel ...               # author + push a v6 thin bundle (BETA, unsupported)
+tt-model package-thin you/mymodel ...               # author + push a v6 thin bundle
 tt-model push         build/mymodel                 # push a staged v5.1 container package (repo id from its manifest)
 tt-model publish      you/mymodel                   # list a public bundle in the community catalog
 tt-model unpublish    you/mymodel                   # delist (repo untouched)

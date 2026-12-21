@@ -3,7 +3,7 @@
 Author on the host where you built or brought up the model, then push. The full authoring
 recipe (every flag, the resulting repo layout, and the offline and hardware tests) lives in the
 per-format guides: **[container_packages.md](container_packages.md)** (v5.1 container) and
-**[thin_packages.md](thin_packages.md)** (v6 thin, beta).
+**[thin_packages.md](thin_packages.md)** (v6 thin).
 
 ```bash
 # v5.1 container: build the OCI image described by tt-model.yaml, then push the staged dir
