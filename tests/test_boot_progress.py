@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-from tt_kernel.boot_progress import (BootTracker, TQDM_RE, TT_DIT_PHASES, VLLM_PHASES,
-                                     diagnose_boot, summarize)
+from tt_kernel.boot_progress import (DEVICE_STALL_S, BootTracker, TQDM_RE, TT_DIT_PHASES,
+                                     VLLM_PHASES, diagnose_boot, stalled_at_device, summarize)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "boot_logs"
 READY = "Application startup complete"
@@ -279,3 +279,55 @@ def test_the_warmup_detail_reads_current_and_legacy_duration_spellings(line, exp
     every current boot -- the one user-visible thing this half of the change delivers."""
     from tt_kernel.boot_progress import _detail_warmup
     assert _detail_warmup(line) == expected
+
+
+# ------------------------------------------------------------------ a boot stuck at device open
+#
+# Seen through `tt robotics serve` on a QuietBox 2: "opening the Tenstorrent device" for 10 min
+# with one thread spinning and no new log line, on chips an earlier run had left without a
+# reset; ready in 49 s once they were reset. Healthy opens print their next line within a
+# second (tt-metal's UMD lines, measured on live boots on the same box).
+
+UMD_LINE = ("2026-12-14 19:22:14.087 | info     |             UMD | Starting devices in cluster "
+            "(cluster.cpp:1042)")
+
+
+@pytest.mark.parametrize("line, silent, stuck", [
+    (UMD_LINE, DEVICE_STALL_S, True),
+    ("2026-12-14 19:22:14.060 | info     |          Device | Opening user mode device driver "
+     "(tt_cluster.cpp:225)", DEVICE_STALL_S + 1, True),
+    ("(EngineCore pid=108) INFO [tt/worker.py:855] Attempting to open mesh device with grid "
+     "shape (1, 1)", 600, True),
+    (UMD_LINE, DEVICE_STALL_S - 1, False),
+    # a long silence anywhere else is a slow step (a JIT compile, a weight conversion), not this
+    ("2026-12-14 19:22:14.945 | info     |           Metal | Enabling program cache on "
+     "MeshDevice 1 (mesh_device.cpp:998)", 3600, False),
+    ("[xvla.server] Loading weights from /hf/hub/models--lerobot--xvla-base", 3600, False),
+    ("", 3600, False),
+])
+def test_a_boot_is_stuck_at_device_open_only_after_a_device_line(line, silent, stuck):
+    assert stalled_at_device(line, silent) is stuck
+
+
+def test_the_stall_card_says_what_happened_and_the_commands_that_clear_it():
+    diag = diagnose_boot(["...", UMD_LINE], exited=False, target="org/x", stalled=True)
+    assert diag["cause"] == "stuck at device open, no output for 2 min"
+    assert "still running" in diag["detail"] and "resets its chips" in diag["detail"]
+    assert "Starting devices in cluster" in diag["evidence"]
+    assert diag["actions"][0].endswith("tt-model stop org/x")
+    assert diag["actions"][1].endswith("tt-model serve org/x")
+    assert "reboot the host" in diag["actions"][2]
+    text = summarize(diag)
+    assert "did not report ready within" not in text
+
+
+@pytest.mark.parametrize("stalled", [True, False], ids=["stalled", "timed-out"])
+def test_a_card_for_a_server_the_caller_already_stopped_offers_only_the_rerun(stalled):
+    """`deploy up` stops a member that did not come up before it prints the card; telling the
+    user it still runs, or to `tt-model stop org/x` (every instance of it), would be wrong."""
+    diag = diagnose_boot(["...", UMD_LINE], exited=False, target="org/x", stalled=stalled,
+                         rerun="tt-model deploy up d.yaml")
+    text = summarize(diag)
+    assert "It has been stopped" in diag["detail"] and "still running" not in text
+    assert "tt-model stop" not in text and "tt-model serve" not in text
+    assert diag["actions"][0].endswith("tt-model deploy up d.yaml")

@@ -15,6 +15,7 @@ looks like the rest of the tool. The modules underneath (``build``, ``container`
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import re
 import shlex
@@ -25,7 +26,8 @@ from pathlib import Path
 from typing import List, Optional, Sequence
 
 from . import MANIFEST_NAME, compat, console, container, hub, localdb, oci
-from .boot_progress import BootTracker, diagnose_boot, summarize
+from . import boot_progress
+from .boot_progress import BootTracker, _fmt_deadline, diagnose_boot, summarize
 from .build import BuildError, build_log_path, finalize, run_build, stage
 from .container_manifest import (
     ContainerManifestError,
@@ -1329,11 +1331,17 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
         else:
             view.begin("waiting for the engine", placeholder=True)
             result = container.wait_ready(name, probe, timeout_s=ready_timeout_s,
-                                          on_line=_feed(tracker, view))
+                                          on_line=_feed(tracker, view),
+                                          stalled=boot_progress.stalled_at_device)
             if result.ready:
                 if view.active:
                     view.done()
                 view.clear()
+            elif result.stalled:
+                if not view.active:
+                    view.begin(_DEVICE_ROW)
+                view.fail(_DEVICE_ROW,
+                          f"no output for {_fmt_deadline(boot_progress.DEVICE_STALL_S)}")
 
     if detach:
         console.note(f"endpoint (once ready):  {endpoint}", marker="→")
@@ -1343,7 +1351,8 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
     assert result is not None
     if not result.ready:
         diag = diagnose_boot(tracker.evidence() or result.tail, exited=result.exited,
-                             target=what, extra_args=extra_args, timeout_s=ready_timeout_s)
+                             target=what, extra_args=extra_args, timeout_s=ready_timeout_s,
+                             stalled=result.stalled)
         raise ContainerCliError(summarize(diag, result.tail), diagnosis=diag)
 
     console.milestone(f"{what} ready  {console.fmt_duration(view.elapsed)}")
@@ -1351,6 +1360,10 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
     console.console.print(_ready_card(name, endpoint, what,
                                       card_rows(manifest, profile) if card_rows else None,
                                       openai_compatible=launcher.OPENAI_COMPATIBLE))
+
+
+#: the row a boot stuck at device open is failed on, whichever row was live
+_DEVICE_ROW = "opening Tenstorrent device"
 
 
 def _host_summary(reqs) -> Optional[str]:
@@ -1439,11 +1452,10 @@ def _live_containers(manifest: Manifest, profile_name: Optional[str] = None,
     return live
 
 
-# The one-line step detail per StopOutcome.reset (see container.StopOutcome).
+# The "stopping" row's detail when no reset row follows it (see container.StopOutcome).
 _STOP_DETAIL = {
     "not_needed": "clean shutdown",
-    "ran": "killed — mesh reset ran",
-    "failed": "killed — mesh reset did NOT complete",
+    "failed": "killed — no image to reset the chips from",
     "skipped": "killed — reset skipped (chips reclaimed)",
 }
 
@@ -1477,34 +1489,80 @@ _DIRTY_STOP_WARNING = {
 }
 
 
-def _warn_dirty_stop(reset: str, left_out: Sequence[int] = (),
-                     also_reset: Sequence[int] = ()) -> None:
-    console.note(_DIRTY_STOP_WARNING.get(reset, _DIRTY_STOP_WARNING["failed"]),
+def _chips(ids: Optional[Sequence[int]]) -> str:
+    if ids is None:
+        return "every chip"
+    return f"chip{'s' if len(ids) != 1 else ''} {', '.join(map(str, ids))}"
+
+
+def _why_left_out(why: dict) -> str:
+    """`chip 1: a container claims it; chips 2, 3: ...`: one clause per distinct reason."""
+    by_reason: dict = {}
+    for chip, reason in sorted(why.items()):
+        by_reason.setdefault(reason, []).append(chip)
+    return "; ".join(f"{_chips(chips)}: {reason}" for reason, chips in by_reason.items())
+
+
+def _warn_dirty_stop(outcome: container.StopOutcome, image: Optional[str] = None) -> None:
+    console.note(_DIRTY_STOP_WARNING.get(outcome.reset, _DIRTY_STOP_WARNING["failed"]),
                  marker="⚠", style="warning")
-    if also_reset:
+    if outcome.also_reset:
         console.note(
-            f"also reset chip(s) {', '.join(map(str, also_reset))}: nothing holds them, and a "
-            "later mesh across them and these chips could otherwise fail to bring up its fabric",
-            marker="↻")
-    if left_out:
+            f"also reset chip(s) {', '.join(map(str, outcome.also_reset))}: nothing holds them, "
+            "and a later mesh across them and these chips could otherwise fail to bring up its "
+            "fabric", marker="↻")
+    if outcome.left_out:
+        why = f" ({_why_left_out(outcome.why_left_out)})" if outcome.why_left_out else ""
         console.note(
-            f"chip(s) {', '.join(map(str, left_out))} were not reset with these chips (in use, "
-            "or not provably free). A later mesh that uses both can fail to bring up its "
-            "fabric (a hang at device open, or 'Fabric Router Sync: Timeout'); before such a "
-            "mesh, reset every chip (tt-smi -r) once nothing else uses them",
+            f"chip(s) {', '.join(map(str, outcome.left_out))} were not reset with these chips"
+            f"{why}. A later mesh that uses both can fail to bring up its fabric (a hang at "
+            "device open, or 'Fabric Router Sync: Timeout'); before such a mesh, reset every "
+            "chip once nothing else uses them:",
             marker="⚠", style="warning")
+        if image:
+            console.note(container.reset_command(image), marker="", wrap=False)
+
+
+def _stop_one(name: str, image: Optional[str], *, ready: bool) -> container.StopOutcome:
+    """``container.stop``, shown as one row per wait: the exit, then any chip reset."""
+    grace = container.STOP_TIMEOUT_S if ready else container.STOP_TIMEOUT_UNREADY_S
+    wait = _fmt_deadline(grace)
+    if not ready:
+        console.note(f"{name} never became ready, so it gets {wait} to exit. If it is "
+                     "still running then, it is killed and its chips are reset, which takes "
+                     "about a minute")
+    with contextlib.ExitStack() as rows:
+        st = rows.enter_context(console.step(f"stopping {name}",
+                                             status=f"waiting up to {wait} for it to exit"))
+        resetting = False
+
+        def on_reset(chips: Optional[List[int]]) -> None:
+            nonlocal st, resetting
+            resetting = True
+            st.detail(f"did not exit within {wait}: killed")
+            rows.close()  # settles the "stopping" row before the reset row starts
+            st = rows.enter_context(console.step(
+                f"resetting {_chips(chips)}", status="tt-smi -r, usually under a minute"))
+
+        outcome = container.stop(name, image=image, grace_s=grace, on_reset=on_reset)
+        if not resetting:
+            st.detail(_STOP_DETAIL[outcome.reset])
+        elif outcome.reset == "failed":
+            st.fail()
+            st.detail("did not complete")
+    return outcome
 
 
 def stop_container(manifest: Manifest, *, profile_name: Optional[str] = None,
                    instance: Optional[str] = None) -> None:
+    probe = launcher_for(manifest.container.kind).ready_probe(manifest)
+    image = container.image_ref(manifest)
     stopped = 0
     for name in _live_containers(manifest, profile_name, instance):
         stopped += 1
-        with console.step(f"stopping {name}") as st:
-            outcome = container.stop(name, image=container.image_ref(manifest))
-            st.detail(_STOP_DETAIL.get(outcome.reset, "killed — mesh reset"))
+        outcome = _stop_one(name, image, ready=container.reached_ready(name, probe))
         if not outcome.clean:
-            _warn_dirty_stop(outcome.reset, outcome.left_out, outcome.also_reset)
+            _warn_dirty_stop(outcome, image)
     if not stopped:
         console.note("nothing running", marker="○")
     else:

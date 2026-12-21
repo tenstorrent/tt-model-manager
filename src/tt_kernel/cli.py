@@ -1958,7 +1958,7 @@ def check_cmd(
         tools = declared.tools and task == probe.TEXT_GENERATION
     caps = probe.Capabilities(task, tools, source=task_source)
     notes = [] if source == "--model" else [f"model id from {source}: {resolved}"]
-    if caps.task is None or caps.task in probe.HEALTH_ONLY_TASKS:
+    if caps.task not in probe.TASKS:  # none, health-only, or a task check does not know
         _check_health(base, served, resolved, caps, package, notes, print_only=print_only)
         return
 
@@ -2009,7 +2009,8 @@ def _check_health(base: str, served: List[str], model_id: str, caps: probe.Capab
                "speaks a standard API (e.g. --task text-to-image)")
     card = f"\n  Its own routes are in its model card: https://huggingface.co/{package.repo_id}" \
         if package else ""
-    message = f"{why}, so this is only a health check (GET /v1/models).{card}"
+    hint = f" {probe.HEALTH_ONLY_HINTS[caps.task]}." if caps.task in probe.HEALTH_ONLY_HINTS else ""
+    message = f"{why}, so this is only a health check (GET /v1/models).{hint}{card}"
     if print_only:
         for note in notes:
             typer.secho(f"○ {note}", fg=typer.colors.CYAN, err=True)
@@ -2775,9 +2776,11 @@ def stop(
 ) -> None:
     """Stop a running container package or v5/v6 bundle server, SIGTERM first.
 
-    A clean SIGTERM lets the server close the mesh on its way out. If the grace period
-    expires and docker has to SIGKILL, the devices are left needing a reset — so the mesh
-    is reset with tt-smi from a throwaway container, and you are told it happened.
+    A clean SIGTERM lets the server close the mesh on its way out. It gets 2 minutes, or
+    15 seconds if it never became ready (a boot stuck at device open ignores SIGTERM). If
+    docker has to SIGKILL, the devices are left needing a reset — so the mesh is reset with
+    tt-smi from a throwaway container, together with every other chip nothing holds, and
+    you are told it happened.
     """
     from . import container_cli
 
@@ -3104,7 +3107,7 @@ def deploy_up(
     _plan_table(placements)
     if print_only:
         return
-    from .boot_progress import diagnose_boot, summarize
+    from .boot_progress import diagnose_boot, stalled_at_device, summarize
 
     started, failed, not_ready = [], [], []
     rolled_back = False
@@ -3131,12 +3134,15 @@ def deploy_up(
                 try:
                     waits = {pool.submit(container.wait_ready, p.container,
                                          launcher_for(p.manifest.container.kind).ready_probe(p.manifest),
-                                         timeout_s=timeout): p for p in started}
+                                         timeout_s=timeout, stalled=stalled_at_device): p
+                             for p in started}
                     for fut in as_completed(waits):
                         p, res = waits[fut], fut.result()
                         if res.ready:
                             continue
-                        diag = diagnose_boot(res.tail, exited=res.exited, target=p.instance.model)
+                        diag = diagnose_boot(res.tail, exited=res.exited, target=p.instance.model,
+                                             stalled=res.stalled,
+                                             rerun=_deploy_rerun(file, p, keep_going))
                         failed.append((p, summarize(diag, res.tail)))
                         not_ready.append(p)
                         if not keep_going:
@@ -3155,20 +3161,39 @@ def deploy_up(
         if not rolled_back:
             _deploy_rollback(started)
         raise
+    if keep_going:   # keep what came up, not what is still booting; stopped before its card
+        _deploy_rollback(not_ready)
     for p, why in failed:
-        console.note(f"{p.instance.name}: {why}", marker="✗", style="error")
+        first, *rest = why.splitlines()
+        console.note(f"{p.instance.name}: {first}", marker="✗", style="error")
+        for line in rest:   # prose wraps under its indent; a command or log line stays whole
+            text = line.lstrip()
+            depth = len(line) - len(text)
+            if depth > 2:
+                console.note(" " * (depth - 2) + text, marker="", style="muted", wrap=False)
+            else:
+                console.hint(text, indent=depth + 2)
     if failed and not keep_going:
         if not rolled_back:
             _deploy_rollback(started)
         raise _err(f"{dep.name}: {', '.join(p.instance.name for p, _ in failed)} did not come up; "
                    "stopped the deployment (pass --keep-going to keep the instances that did)")
-    _deploy_rollback(not_ready)   # --keep-going keeps what came up, not what is still booting or broken
     ready = [p for p in started if p not in not_ready]
     console.milestone(f"{dep.name}: {len(ready)} of {len(placements)} instance(s) ready")
     _plan_table(ready)
     if failed:
         raise _err(f"{dep.name}: {', '.join(p.instance.name for p, _ in failed)} did not come up and "
                    "were stopped; kept the rest (--keep-going)")
+
+
+def _deploy_rerun(file: str, p, keep_going: bool) -> str:
+    """How to start an instance again once ``deploy up`` has stopped it: the whole deployment,
+    or, with --keep-going (the others still run), only this instance, where it was placed."""
+    if not keep_going:
+        return shlex.join(["tt-model", "deploy", "up", file])
+    return shlex.join(["tt-model", "serve", "--name", p.instance.name, "--profile", p.profile,
+                       "--device-id", ",".join(map(str, p.chips)), "--port", str(p.port),
+                       p.instance.model, *p.instance.args])
 
 
 def _deploy_rollback(started) -> None:

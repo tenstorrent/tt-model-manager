@@ -144,7 +144,7 @@ def test_deploy_up_rolls_back_and_explains_when_an_instance_does_not_come_up(tmp
     monkeypatch.setattr(container, "container_exists", lambda n: True)
     monkeypatch.setattr(container, "is_running", lambda n: False)
     monkeypatch.setattr(container, "remove", lambda n, force=False: removed.append(n))
-    monkeypatch.setattr(container, "wait_ready", lambda name, probe, timeout_s=0: container.ReadyResult(
+    monkeypatch.setattr(container, "wait_ready", lambda name, probe, timeout_s=0, **kw: container.ReadyResult(
         not name.endswith(".b"), name.endswith(".b"), ["RuntimeError: Invalid device ID in TT_VISIBLE_DEVICES: 2"], 1.0))
     res = CliRunner().invoke(cli.app, ["deploy", "up", "d.yaml"])
     assert res.exit_code != 0
@@ -177,8 +177,12 @@ def up(tmp_path, pkg, monkeypatch):
     monkeypatch.setattr(container_cli, "stop_container", stop)
     monkeypatch.setattr(container, "container_exists", lambda n: False)
 
-    def wait(name, probe, timeout_s=0):
+    def wait(name, probe, timeout_s=0, stalled=None):
+        calls["stall_rule"] = stalled
         ok = calls["ready"](name)
+        if not ok and calls.get("stuck"):
+            return container.ReadyResult(False, False, ["| UMD | Starting devices in cluster"],
+                                         1.0, stalled=True)
         return container.ReadyResult(ok, False, [] if ok else ["still loading"], 1.0)
     monkeypatch.setattr(container, "wait_ready", wait)
     return (lambda *flags: CliRunner().invoke(cli.app, ["deploy", "up", "d.yaml", *flags])), calls
@@ -190,6 +194,71 @@ def test_keep_going_stops_an_instance_that_timed_out_and_exits_1(up):
     res = run("--keep-going")
     assert res.exit_code == 1
     assert calls["stopped"] == ["b"], "b would keep booting on its chips, outside the deployment"
+
+
+def test_an_instance_stuck_at_device_open_is_named_and_rolled_back(up):
+    """TT-Robotics stacks start with `deploy up`, which waited hours on a boot stuck at device
+    open. The stall rule ends the wait; the summary says where it stuck and how to clear it."""
+    from tt_kernel.boot_progress import stalled_at_device
+
+    run, calls = up
+    calls["ready"] = lambda name: not name.endswith(".b")
+    calls["stuck"] = True
+    res = run()
+    assert res.exit_code != 0
+    assert calls["stall_rule"] is stalled_at_device
+    flat = " ".join(res.output.split())
+    assert "b: stuck at device open, no output for 2 min" in flat
+    assert sorted(calls["stopped"]) == ["a", "b"]
+    # the card comes after the rollback: b is stopped, so no "still running" and no bare
+    # `tt-model stop org/m`, which would stop every instance of the model
+    assert "It has been stopped" in flat and "still running" not in flat
+    assert "tt-model stop" not in flat and "start it again: tt-model deploy up d.yaml" in flat
+
+
+@pytest.mark.parametrize("stuck", [True, False], ids=["stalled", "timed-out"])
+def test_keep_going_says_how_to_start_only_the_member_it_stopped(up, stuck):
+    """With --keep-going the others keep running, so the card names the one instance and where
+    it was placed; `deploy up` again would collide with the kept instances."""
+    from tt_kernel import console
+
+    run, calls = up
+    calls["ready"] = lambda name: not name.endswith(".b")
+    calls["stuck"] = stuck
+    calls["on_stop"] = lambda inst: console.note(f"[stop {inst}]")
+    res = run("--keep-going")
+    flat = " ".join(res.output.split())
+    assert res.exit_code == 1 and calls["stopped"] == ["b"]
+    assert res.output.index("[stop b]") < res.output.index("✗ b:"), "the card said it was stopped"
+    assert "It has been stopped" in flat
+    assert "still running" not in flat and "tt-model stop" not in flat
+    assert ("tt-model serve --name b --profile p300 --device-id 2,3 --port 20001 org/m"
+            in res.output), "a pasteable command stays on one line"
+
+
+def test_the_keep_going_rerun_command_serves_the_same_placement(tmp_path, pkg, monkeypatch):
+    """The command the card gives is one `tt-model serve` takes, and it asks for the same
+    instance, profile, chips, port and engine args that `deploy up` started."""
+    import shlex
+
+    from typer.testing import CliRunner
+
+    from tt_kernel import cli, container_cli
+
+    dep = _dep(tmp_path, "instances:\n  - {name: a, model: org/m, profile: p300}\n  - {name: b, "
+                         "model: org/m, profile: p300, args: [--max-model-len, '8192']}\n")
+    b = _plan(dep, pkg)[1]
+    rerun = cli._deploy_rerun("d.yaml", b, keep_going=True)
+    seen = {}
+    monkeypatch.setattr(container_cli, "authored_manifest_hint", lambda t: None)
+    monkeypatch.setattr(container_cli, "resolve_target", lambda t: pkg)
+    monkeypatch.setattr(container_cli, "pull_dir", lambda repo: tmp_path)
+    monkeypatch.setattr(container_cli, "serve_container", lambda m, **kw: seen.update(kw))
+    res = CliRunner().invoke(cli.app, shlex.split(rerun)[1:])
+    assert res.exit_code == 0, res.output
+    assert (seen["instance"], seen["profile_name"], seen["device_id"], seen["target"]) == \
+        ("b", "p300", "2,3", "org/m")
+    assert seen["port"] == b.port and seen["extra_args"][-2:] == ["--max-model-len", "8192"]
 
 
 def test_a_start_failure_of_any_kind_rolls_back_what_started(up):

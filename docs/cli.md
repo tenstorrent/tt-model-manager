@@ -73,9 +73,10 @@ the serving kind implies), and is `text-generation` for anything else.
 | `text-to-image` | `POST /v1/images/generations`; the image is saved to `--output`, or to `<model>-<time>.jpg` in the current directory |
 | `feature-extraction` | `POST /v1/embeddings` |
 | `automatic-speech-recognition`, `text-to-speech`, `text-to-video`, `image-classification` | none yet: a health check (`GET /v1/models`) that says so |
+| `robotics` | a health check that names `tt robotics check`, which sends a policy a real observation |
 
-A package with no task to go on, such as a `tt-dit-server` package whose card names none, also
-gets only the health check; `--task` says which standard API it speaks. `--api-key` (or
+A package with no task to go on, such as a `tt-dit-server` package whose card names none, or one
+whose task is not in this table, also gets only the health check; `--task` says which standard API it speaks. `--api-key` (or
 `TT_MODEL_API_KEY`) is optional: it is sent as `Authorization: Bearer <key>`, for a server
 started with authentication on.
 

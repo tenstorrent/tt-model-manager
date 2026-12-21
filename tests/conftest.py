@@ -81,6 +81,25 @@ def _no_real_proc_scan(monkeypatch):
                         lambda proc_root=None: real(proc_root) if proc_root else set())
 
 
+#: The real readiness scan, for the tests that exercise it against a faked ``docker logs``.
+_REAL_REACHED_READY = container.reached_ready
+
+
+@pytest.fixture(autouse=True)
+def _no_real_ready_scan(monkeypatch, tmp_path_factory):
+    """Keep ``stop`` from reading this host's container logs or its driver's list of who has
+    each chip open: every stopped container reached ready, and the driver lists nothing."""
+    monkeypatch.setattr(container, "reached_ready", lambda name, probe: True)
+    monkeypatch.setattr(container, "KMD_CHIP_PIDS",
+                        str(tmp_path_factory.getbasetemp() / "no-tt-kmd" / "{}" / "pids"))
+
+
+@pytest.fixture
+def real_reached_ready(monkeypatch):
+    monkeypatch.setattr(container, "reached_ready", _REAL_REACHED_READY)
+    return _REAL_REACHED_READY
+
+
 #: The real label listing, for the tests that exercise it against a faked ``_run``.
 _REAL_LABELLED_CONTAINERS = container.labelled_containers
 
