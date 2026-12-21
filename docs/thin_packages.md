@@ -172,8 +172,10 @@ tt-model package-thin ... --device-count 2 --mesh 1x2 --env FLUX3_MESH=1x2 \
 | `extra_args` | **replaces** the bundle's `--extra-arg` list; `[]` drops them. A YAML mapping or list item is written as one JSON token |
 
 `package-thin` refuses duplicate names, a default that is not a profile, and a mesh that does not
-match the profile's chip count (including a mesh the profile inherits). A `tt-dit-server` profile
-cannot set `extra_args`, because that kind passes none to its app.
+match the profile's chip count (including a mesh the profile inherits). A named mesh such as
+`P150x2` has no chip count to check, so a profile that changes the chip count must set its own
+`mesh` rather than inherit a named one. A `tt-dit-server` profile cannot set `extra_args`, because
+that kind passes none to its app.
 
 At serve time `run.sh` reads `TT_MODEL_PROFILE` (default: the default profile), applies that
 profile's chips, mesh, env and args, and exports `TT_MODEL_PROFILE` so `tt-model ps` can show it.
@@ -181,7 +183,10 @@ An unknown name stops `run.sh` with exit code 2 and the list of profiles. The pr
 before anything passed to `run.sh`, so a caller's own argument still wins. This works the same for
 every `deps.kind`. `tt-model serve <id> --profile <name>` sets the variable for you,
 `tt-model profiles <id>` lists the profiles, and `pull`'s device-count check only needs the
-smallest profile's chips.
+smallest profile's chips. When the default profile needs more chips than the host has, `pull` (and
+the install a first `serve` runs) says so and prints the serve command with the largest profile that
+fits, for example `tt-model serve <id> --profile p150`. `serve` checks a `--profile` name before it
+installs anything.
 
 ## Serving front end: `deps.kind` picks vLLM or a direct ASGI app
 

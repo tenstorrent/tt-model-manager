@@ -41,6 +41,7 @@ from .manifest import (
     DEFAULT_PORT,
     THIN_KINDS,
     check_thin_profiles,
+    fitting_thin_profile,
     Capabilities,
     CardSpec,
     CompatibilityReport,
@@ -1236,12 +1237,14 @@ def pull(
         )
 
 
-def _gate_compat_and_wheels(manifest, *, force, arch, verb: str) -> None:
+def _gate_compat_and_wheels(manifest, *, force, arch, verb: str) -> int:
     """Shared install/refresh gate: a fatal incompatibility is refused, non-fatal warnings need
     ``--force``, and a v5-fat bundle's shipped wheels are checked against this interpreter/platform.
-    ``verb`` ("install"/"refresh") only shapes the error text.
+    ``verb`` ("install"/"refresh") only shapes the error text. Returns the host's detected chip
+    count (0 when unknown).
     """
-    report = compare(manifest, metal.local_env(arch_override=arch))
+    local = metal.local_env(arch_override=arch)
+    report = compare(manifest, local)
     _print_report(report)
     if report.has_fatal:
         raise _err(f"Refusing to {verb}: fatal incompatibility (see above).")
@@ -1257,6 +1260,7 @@ def _gate_compat_and_wheels(manifest, *, force, arch, verb: str) -> None:
             if not force:
                 raise _err("Shipped wheel(s) not built for this interpreter/platform; "
                            "--force to attempt anyway (likely to fail at pip install).")
+    return local.device_count or 0
 
 
 def _materialize_and_record(
@@ -1349,7 +1353,7 @@ def _install_self_contained(
     after the download, could record a sha a mid-flight push had already moved past). ``revision``
     is the user's original request, kept only to mark a deliberate ``@revision`` pin.
     """
-    _gate_compat_and_wheels(manifest, force=force, arch=arch, verb="install")
+    host_devices = _gate_compat_and_wheels(manifest, force=force, arch=arch, verb="install")
 
     dest = runtime.resolve_models_dir(models_dir, repo_id)
     prev = localdb.get(repo_id) or {}
@@ -1373,7 +1377,15 @@ def _install_self_contained(
     if not weights_path and manifest.weights:
         typer.secho(f"  (weights fetched at serve time from {manifest.weights.repo_id}; "
                     "pass --with-weights to pre-download)", fg=typer.colors.CYAN)
-    typer.secho(f"  Serve:  tt-model serve {repo_id}", fg=typer.colors.CYAN)
+    serve_cmd = f"tt-model serve {repo_id}"
+    fit = fitting_thin_profile(manifest, host_devices)
+    if fit:
+        default = manifest.default_thin_profile()
+        need = manifest.with_thin_profile(default).device_count
+        console.note(f"the default profile {default} needs {need} chip(s) and this host has "
+                     f"{host_devices}; serve the {fit} profile instead", marker="!", style="warning")
+        serve_cmd += f" --profile {fit}"
+    typer.secho(f"  Serve:  {serve_cmd}", fg=typer.colors.CYAN)
 
 
 def _warn_if_update_available(repo_id: str, entry: dict) -> None:
@@ -1502,14 +1514,15 @@ def _installed_manifest(entry: dict) -> Optional[Manifest]:
         return None
 
 
-def _bundle_profile(entry: dict, repo_id: str, *, profile: Optional[str],
+def _bundle_profile(mani: Optional[Manifest], repo_id: str, *, profile: Optional[str],
                     device_id: Optional[str], name: Optional[str]) -> Optional[str]:
     """``serve --profile`` for a v5/v6 bundle: the profile to launch, checked against the bundle.
 
     A bundle without serve profiles has one launch config, so the flag is ignored there, as
-    ``--device-id``/``--name`` always are; say so rather than drop them silently.
+    ``--device-id``/``--name`` always are; say so rather than drop them silently. ``mani`` is the
+    installed manifest, or the downloaded one before a first install, so a bad name is refused
+    before the venv is built.
     """
-    mani = _installed_manifest(entry)
     profiled = mani is not None and bool(mani.thin_profiles)
     ignored = [f for f, v in (("--profile", None if profiled else profile),
                               ("--device-id", device_id), ("--name", name)) if v]
@@ -1856,8 +1869,9 @@ def serve(
         elif not local_only and not no_update_check:
             _warn_if_update_available(repo_id, entry)
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
-                              profile=_bundle_profile(entry, repo_id, profile=profile,
-                                                      device_id=device_id, name=name))
+                              profile=_bundle_profile(_installed_manifest(entry), repo_id,
+                                                      profile=profile, device_id=device_id,
+                                                      name=name))
         return
 
     if local_only:
@@ -1878,14 +1892,15 @@ def serve(
         mani = Manifest.from_json(manifest_path.read_text())
         if not mani.has_own_venv:
             raise _err(f"{repo_id} is not a self-contained bundle (schema {mani.schema_version}).")
+        chosen_profile = _bundle_profile(mani, repo_id, profile=profile,
+                                         device_id=device_id, name=name)
         _install_self_contained(repo_id, snapshot, mani, force=force, arch=arch,
                                 models_dir=None, with_weights=False,
                                 revision=revision, resolved_revision=resolved)
     entry = localdb.get(repo_id)
     if entry and entry.get("self_contained"):
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
-                              profile=_bundle_profile(entry, repo_id, profile=profile,
-                                                      device_id=device_id, name=name))
+                              profile=chosen_profile)
 
 
 # ---------------------------------------------------------------------------- check
