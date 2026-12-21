@@ -48,6 +48,7 @@ from .manifest import (
     WEIGHTS_REVISION_ENV,
     WeightsRef,
     WheelArtifact,
+    check_thin_profiles,
 )
 
 # Where the shipped wheels and the embedded metal tree live inside the bundle.
@@ -821,6 +822,19 @@ def render_run_sh(manifest: Manifest) -> str:
     weights = manifest.weights.repo_id if manifest.weights else ""
     mesh_device = (manifest.mesh.topology if manifest.mesh and manifest.mesh.topology else "") or ""
     author_env = dict(manifest.env or {})
+    # Serve profiles: run.sh's profile switch sets the chips, mesh, env and launch args per profile,
+    # so the rest of the script renders once from the bundle without those values.
+    profile_switch = _render_profile_switch(manifest, launch_args=not is_dit_kind)
+    if profile_switch:
+        res = manifest.resources
+        manifest = manifest.model_copy(update={
+            "env": {},
+            "mesh": manifest.mesh.model_copy(update={"fabric": None}) if manifest.mesh else None,
+            "resources": res.model_copy(update={
+                "extra_args": [], "tt_additional_config": {}, "trace_region_bytes": None,
+            }) if res else None,
+        })
+        mesh_device, author_env = "$_TT_MESH", {}
     # Chips: the operator's TT_METAL_VISIBLE_DEVICES, else the first N of a TT_VISIBLE_DEVICES
     # grant (from whatever scheduler launched us), else the author's --env value, else 0..N-1.
     # The grant is narrowed to the chips used (the vLLM plugin sizes its mesh from what is
@@ -830,11 +844,12 @@ def render_run_sh(manifest: Manifest) -> str:
     nchips = max(int(manifest.device_count or 1), 1)
     first_n = ",".join(str(i) for i in range(nchips))
     default_chips = author_env.pop("TT_METAL_VISIBLE_DEVICES", None) or first_n
-    single_chip_desc = "" if nchips != 1 or manifest.arch != "blackhole" else """
-    _P150_MGD="$TTNN_DIR/tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto"
-    if [ -z "${TT_MESH_GRAPH_DESC_PATH:-}" ] && [ -f "$_P150_MGD" ]; then
-      export TT_MESH_GRAPH_DESC_PATH="$_P150_MGD"
-    fi"""
+    single_chip_desc = "" if nchips != 1 or manifest.arch != "blackhole" else _P150_MGD_LINES
+    if profile_switch:
+        nchips, first_n, default_chips = "$_TT_NCHIPS", "$_TT_FIRST_N", "$_TT_CHIPS"
+        if manifest.arch == "blackhole":
+            single_chip_desc = ('\n    if [ "$NCHIPS" = 1 ]; then'
+                                + _P150_MGD_LINES.replace("\n", "\n  ") + "\n    fi")
     chips_block = f"""NCHIPS={nchips}
 if [ -z "${{TT_METAL_VISIBLE_DEVICES:-}}" ]; then
   if [ -n "${{TT_VISIBLE_DEVICES:-}}" ]; then
@@ -855,6 +870,8 @@ export TT_METAL_VISIBLE_DEVICES
     extra_env = "".join(
         f'export {k}="{v}"\n' for k, v in author_env.items()
     )
+    if profile_switch:
+        extra_env = "_tt_profile_env\n"
     # The tt_transformers adapter reads HF_MODEL from the env (not vLLM's --model).
     hf_export = ""
     weights_rev = manifest.weights.revision if manifest.weights else None
@@ -943,11 +960,7 @@ export MODEL_WEIGHTS_DIR="$resolved_hf_model"
     # for a multi-chip mesh (mesh.fabric = FABRIC_1D...) ran fabric-OFF and could not form its mesh —
     # even though the manifest declared it (issue #86). Single-chip bundles set neither field and are
     # byte-for-byte unchanged (no empty --additional-config).
-    tt_cfg: Dict[str, object] = dict(res.tt_additional_config) if res else {}
-    if manifest.mesh and manifest.mesh.fabric:
-        tt_cfg["fabric_config"] = manifest.mesh.fabric
-    if res and res.trace_region_bytes:
-        tt_cfg["trace_region_size"] = res.trace_region_bytes
+    tt_cfg = _tt_additional_config(manifest)
     if tt_cfg:
         # json has only double-quoted keys/values, so shlex.quote wraps the whole blob in single
         # quotes cleanly — one argv token when this string is spliced into the CMD=() array below.
@@ -994,7 +1007,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
 VENV="${{VENV:-$HERE/venv}}"
 PYBIN="$VENV/bin/python"
-
+{profile_switch}
 # Locate ttnn WITHOUT importing it — importing loads _ttnn.so, which is exactly what needs the
 # LD_PRELOAD below (chicken-and-egg). find_spec resolves the path without executing the module.
 TTNN_DIR="$("$PYBIN" -c 'import importlib.util,os;print(os.path.dirname(importlib.util.find_spec("ttnn").origin))')"
@@ -1046,6 +1059,73 @@ if [ "${{TT_MODEL_PRINT:-0}}" = "1" ]; then
 fi
 {weight_prefetch}exec "${{CMD[@]}}"
 """
+
+
+_P150_MGD_LINES = """
+    _P150_MGD="$TTNN_DIR/tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto"
+    if [ -z "${TT_MESH_GRAPH_DESC_PATH:-}" ] && [ -f "$_P150_MGD" ]; then
+      export TT_MESH_GRAPH_DESC_PATH="$_P150_MGD"
+    fi"""
+
+
+def _tt_additional_config(manifest: Manifest) -> Dict[str, object]:
+    """The ``{"tt": ...}`` payload of vLLM's ``--additional-config``: the author's values + fabric/trace."""
+    res = manifest.resources
+    tt_cfg: Dict[str, object] = dict(res.tt_additional_config) if res else {}
+    if manifest.mesh and manifest.mesh.fabric:
+        tt_cfg["fabric_config"] = manifest.mesh.fabric
+    if res and res.trace_region_bytes:
+        tt_cfg["trace_region_size"] = res.trace_region_bytes
+    return tt_cfg
+
+
+def _render_profile_switch(manifest: Manifest, *, launch_args: bool) -> str:
+    """run.sh's serve-profile switch, or "" for a bundle without profiles.
+
+    ``TT_MODEL_PROFILE`` picks the profile (default: ``deps.default_profile``). Each arm sets the
+    chip count, chip list and mesh the rest of run.sh reads, defines ``_tt_profile_env`` (called
+    where the bundle's own env is exported), and puts the profile's launch args ahead of the
+    caller's in ``"$@"``, which every kind's command ends with.
+    """
+    if not manifest.thin_profiles:
+        return ""
+    default = manifest.default_thin_profile()
+    names = ", ".join(p.name for p in manifest.thin_profiles)
+    arms = []
+    for p in manifest.thin_profiles:
+        m = manifest.with_thin_profile(p.name)
+        env = dict(m.env)
+        nchips = max(int(m.device_count or 1), 1)
+        first_n = ",".join(str(i) for i in range(nchips))
+        chips = env.pop("TT_METAL_VISIBLE_DEVICES", None) or first_n
+        mesh = m.mesh.topology if m.mesh and m.mesh.topology else ""
+        args: List[str] = []
+        if launch_args:
+            args = [str(a) for a in (m.resources.extra_args if m.resources else [])]
+            tt_cfg = _tt_additional_config(m) if manifest.deps.kind == "vllm" else {}
+            if tt_cfg:
+                args += ["--additional-config", json.dumps({"tt": tt_cfg})]
+        exports = "".join(f'      export {k}="{v}"\n' for k, v in env.items()) or "      :\n"
+        arm = (f"  {p.name})\n"
+               f"    _TT_NCHIPS={nchips} _TT_FIRST_N={first_n} _TT_CHIPS={shlex.quote(chips)} "
+               f"_TT_MESH={shlex.quote(mesh)}\n"
+               f"    _tt_profile_env() {{\n{exports}    }}\n")
+        if args:
+            arm += f'    set -- {" ".join(shlex.quote(a) for a in args)} "$@"\n'
+        arms.append(arm + "    ;;\n")
+    return (
+        f"# Serve profile (TT_MODEL_PROFILE; `tt-model serve --profile`): {names}.\n"
+        f'TT_MODEL_PROFILE="${{TT_MODEL_PROFILE:-{default}}}"\n'
+        'case "$TT_MODEL_PROFILE" in\n'
+        + "".join(arms)
+        + "  *)\n"
+        f'    echo "run.sh: no serve profile named \'$TT_MODEL_PROFILE\'; this bundle has: {names} '
+        f'(default: {default})" >&2\n'
+        "    exit 2\n"
+        "    ;;\n"
+        "esac\n"
+        "export TT_MODEL_PROFILE\n"
+    )
 
 
 def stage_package(
@@ -1333,6 +1413,8 @@ def stage_thin_package(
     device_count: int = 1,
     mesh: Optional[Mesh] = None,
     env: Optional[Dict[str, str]] = None,
+    serve_profiles: Optional[list] = None,
+    default_profile: Optional[str] = None,
     resources: Optional[Resources] = None,
     capabilities: Optional[Capabilities] = None,
     readme: Optional[Path] = None,
@@ -1540,6 +1622,8 @@ def stage_thin_package(
         vllm=vllm_spec,
         model_dir=".",
         extra_code_dir=extra_code_rel,
+        serve_profiles=list(serve_profiles or []),
+        default_profile=default_profile,
         verify=list(verify or []),
         kind=kind,
         app=app,
@@ -1565,6 +1649,8 @@ def stage_thin_package(
         deps=deps,
     )
 
+    check_thin_profiles(deps.serve_profiles, deps.default_profile, kind=kind,
+                        device_count=device_count, mesh=mesh)
     (staged / INSTALL_SCRIPT).write_text(render_install_sh(manifest))
     (staged / RUN_SCRIPT).write_text(render_run_sh(manifest))
     for s in (INSTALL_SCRIPT, RUN_SCRIPT):

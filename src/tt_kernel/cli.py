@@ -40,12 +40,14 @@ from . import (
 from .manifest import (
     DEFAULT_PORT,
     THIN_KINDS,
+    check_thin_profiles,
     Capabilities,
     CardSpec,
     CompatibilityReport,
     Manifest,
     Mesh,
     Resources,
+    ThinProfile,
     WeightsRef,
     check_pipeline_tag,
     compare,
@@ -470,6 +472,45 @@ def _classify_wheels(wheels_dir: Path) -> dict:
     return found
 
 
+def _load_thin_profiles(path: str) -> List[ThinProfile]:
+    """Read ``package-thin --profiles``: a YAML (or JSON) list of serve profiles.
+
+    A mapping or list in ``extra_args`` is written as one JSON token, so a JSON-valued vLLM flag
+    needs no quoting in YAML.
+    """
+    import yaml
+
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise _err(f"--profiles {path!r} is not a file.")
+    try:
+        data = yaml.safe_load(p.read_text())
+    except yaml.YAMLError as exc:
+        raise _err(f"--profiles {path}: not valid YAML: {exc}")
+    if not isinstance(data, list) or not all(isinstance(d, dict) for d in data):
+        raise _err(f"--profiles {path}: expected a list of profiles (each a mapping with a name).")
+    known = set(ThinProfile.model_fields)
+    out: List[ThinProfile] = []
+    for i, d in enumerate(data):
+        unknown = sorted(set(d) - known)
+        if unknown:
+            raise _err(f"--profiles {path}: profile {d.get('name', i)!r} has unknown key(s) "
+                       f"{', '.join(map(str, unknown))}; allowed: {', '.join(ThinProfile.model_fields)}.")
+        d = dict(d)
+        if isinstance(d.get("env"), dict):
+            d["env"] = {str(k): str(v) for k, v in d["env"].items()}
+        if isinstance(d.get("extra_args"), list):
+            d["extra_args"] = [json.dumps(a) if isinstance(a, (dict, list)) else str(a)
+                               for a in d["extra_args"]]
+        if d.get("mesh") is not None:
+            d["mesh"] = str(d["mesh"])
+        try:
+            out.append(ThinProfile.model_validate(d))
+        except ValueError as exc:
+            raise _err(f"--profiles {path}: profile {d.get('name', i)!r}: {exc}")
+    return out
+
+
 @app.command(rich_help_panel="Publish models")
 def package(
     repo_id: Optional[str] = typer.Argument(
@@ -817,6 +858,13 @@ def package_thin(
     tt_config_json: Optional[str] = typer.Option(
         None, "--tt-config-json", help='JSON object merged into --additional-config {"tt": ...}.'),
     env: Optional[List[str]] = typer.Option(None, "--env", help="KEY=VALUE serving env (repeatable)."),
+    profiles_file: Optional[str] = typer.Option(
+        None, "--profiles", help="YAML list of serve profiles (name, description, device_count, "
+        "mesh, fabric, env, extra_args); each overrides the bundle-level values above and inherits "
+        "the rest. `tt-model serve <id> --profile <name>` picks one."),
+    default_profile: Optional[str] = typer.Option(
+        None, "--default-profile", help="The profile run.sh launches when none is asked for "
+        "(default: the first in --profiles)."),
     readme: Optional[str] = typer.Option(None, "--readme", help="Authored model card staged verbatim as README.md."),
     pipeline_tag: Optional[str] = typer.Option(
         None, "--pipeline-tag", help="The Hugging Face task the model serves (text-generation, "
@@ -937,6 +985,14 @@ def package_thin(
         env_map[k] = v
     mesh = Mesh(devices=device_count, topology=mesh_topology, fabric=mesh_fabric) \
         if (mesh_topology or mesh_fabric) else None
+    if default_profile and not profiles_file:
+        raise _err("--default-profile needs --profiles.")
+    serve_profiles = _load_thin_profiles(profiles_file) if profiles_file else []
+    try:
+        check_thin_profiles(serve_profiles, default_profile, kind=kind,
+                            device_count=device_count, mesh=mesh)
+    except ValueError as exc:
+        raise _err(f"--profiles: {exc}")
     resources = Resources(
         max_num_seqs=max_num_seqs, block_size=block_size, max_model_len=max_model_len,
         trace_region_bytes=trace_region_bytes, tt_additional_config=tt_config,
@@ -996,6 +1052,7 @@ def package_thin(
         vllm_common_requirements=common_path,
         vllm_version=vllm_version, with_vllm=with_vllm,
         weights=weights_block, device_count=device_count, mesh=mesh, env=env_map,
+        serve_profiles=serve_profiles, default_profile=default_profile,
         resources=resources, capabilities=capabilities, readme=readme_path,
         provenance=provenance_path, python_version=python_version, pipeline_tag=task,
         tt_metal_version=(
@@ -1051,6 +1108,11 @@ def package_thin(
     if requirements is None:
         console.note("requirements.txt has TODO pins for TTTv2 + the models wheel (issue #29 M0) — "
                      "edit them once those wheels publish.", marker="!", style="warning")
+    if manifest.thin_profiles:
+        default_name = manifest.default_thin_profile()
+        console.note("serve profiles: " + ", ".join(
+            p.name + (" (default)" if p.name == default_name else "")
+            for p in manifest.thin_profiles), marker="•")
     staged_readme = staged / "README.md"
     local_readme_summary: Optional[str] = None
     if staged_readme.is_file():
@@ -1432,28 +1494,65 @@ def _install_root(entry: dict) -> Path:
                 or Path(entry.get("run_script") or "").parent)
 
 
-def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional[List[str]] = None) -> None:
+def _installed_manifest(entry: dict) -> Optional[Manifest]:
+    """The manifest an installed v5/v6 bundle was installed from, or None when unreadable."""
+    try:
+        return Manifest.from_json((_install_root(entry) / MANIFEST_NAME).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _bundle_profile(entry: dict, repo_id: str, *, profile: Optional[str],
+                    device_id: Optional[str], name: Optional[str]) -> Optional[str]:
+    """``serve --profile`` for a v5/v6 bundle: the profile to launch, checked against the bundle.
+
+    A bundle without serve profiles has one launch config, so the flag is ignored there, as
+    ``--device-id``/``--name`` always are; say so rather than drop them silently.
+    """
+    mani = _installed_manifest(entry)
+    profiled = mani is not None and bool(mani.thin_profiles)
+    ignored = [f for f, v in (("--profile", None if profiled else profile),
+                              ("--device-id", device_id), ("--name", name)) if v]
+    if ignored:
+        one = len(ignored) == 1
+        console.note(f"{' and '.join(ignored)} {'applies' if one else 'apply'} only to container "
+                     f"packages; {repo_id} is a v5/v6 bundle with one launch config, so "
+                     f"{'it was' if one else 'they were'} ignored", marker="•")
+    if not profiled or profile is None:
+        return None
+    if profile not in [p.name for p in mani.thin_profiles]:
+        raise _err(f"{repo_id} has no serve profile named {profile!r}; it has: "
+                   f"{', '.join(p.name for p in mani.thin_profiles)}. See `tt-model profiles {repo_id}`.")
+    return profile
+
+
+def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional[List[str]] = None,
+                          profile: Optional[str] = None) -> None:
     """Serve a v5 self-contained bundle by running its own ``run.sh`` in its own venv.
 
     ``run.sh`` wires the engine env (LD_PRELOAD of _ttnncpp.so, TT_METAL_HOME, EXTRA_MODELS_DIR,
     fabric-off) and launches the OpenAI server from the bundle's venv — no host stack involved.
+    ``profile`` picks one of a v6 bundle's serve profiles (run.sh reads ``TT_MODEL_PROFILE``).
     """
     run_script = entry.get("run_script")
     if not run_script or not Path(run_script).is_file():
         raise _err(f"Self-contained bundle for {entry.get('repo_id')} is missing its run.sh "
                    f"({run_script}). Re-run `tt-model pull {entry.get('repo_id')}`.")
     argv = ["bash", str(run_script), *(extra_args or [])]
-    typer.secho(f"[vLLM self-contained: {entry.get('repo_id')} via {run_script}]", fg=typer.colors.CYAN)
+    env = {**os.environ, **({"TT_MODEL_PROFILE": profile} if profile else {})}
+    typer.secho(f"[vLLM self-contained: {entry.get('repo_id')}"
+                f"{f' (profile {profile})' if profile else ''} via {run_script}]",
+                fg=typer.colors.CYAN)
     if print_only:
         # run.sh resolves the interpreter/LD_PRELOAD/paths at runtime; ask it to echo the fully
         # resolved command + env instead of the bare `bash run.sh` line.
-        subprocess.run(argv, env={**os.environ, "TT_MODEL_PRINT": "1"})
+        subprocess.run(argv, env={**env, "TT_MODEL_PRINT": "1"})
         return
     # run.sh execs the server, so the PID bash writes here is the server's own.
     pid_file = _install_root(entry) / SERVE_PID_FILE
     argv = ["bash", "-c", 'echo $$ > "$0" && exec "$@"', str(pid_file), *argv]
     try:
-        raise typer.Exit(code=subprocess.run(argv).returncode)
+        raise typer.Exit(code=subprocess.run(argv, env=env).returncode)
     except KeyboardInterrupt:
         raise typer.Exit(code=130)
     finally:
@@ -1517,7 +1616,8 @@ def _bundle_server(entry: dict) -> Optional[dict]:
                    Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0") if "=" in kv)
     except OSError:
         env = {}
-    return {"name": f"pid {pid}", "repo": entry.get("repo_id", "?"), "profile": "-", "instance": "",
+    return {"name": f"pid {pid}", "repo": entry.get("repo_id", "?"),
+            "profile": env.get("TT_MODEL_PROFILE", "-"), "instance": "",
             "chips": env.get("TT_VISIBLE_DEVICES", env.get("TT_METAL_VISIBLE_DEVICES", "")),
             "port": ports[-1] if ports else "", "status": "running", "kind": "bundle"}
 
@@ -1595,9 +1695,9 @@ def serve(
         "Ignored when --refresh is given: --refresh is the explicit opt-in and still hits the Hub."
     ),
     profile: Optional[str] = typer.Option(
-        None, "--profile", help="For a container package: which serve profile to launch "
-        "(default: the author's). See `tt-model profiles <id>`. A v5/v6 bundle has one launch "
-        "config, so it is ignored there, with a note."
+        None, "--profile", help="Which serve profile to launch (default: the author's), for a "
+        "container package or a v6 bundle that declares profiles. See `tt-model profiles <id>`. "
+        "A bundle without profiles has one launch config, so it is ignored there, with a note."
     ),
     detach: bool = typer.Option(
         False, "--detach", help="For a container package: start the container and return "
@@ -1741,15 +1841,6 @@ def serve(
                          marker="•")
         extra_args = ["--port", str(chosen)] + extra_args
 
-    # Past the container branch, the container-only options have nothing to act on. Say so
-    # rather than drop them silently.
-    ignored = [f for f, v in (("--profile", profile), ("--device-id", device_id), ("--name", name)) if v]
-    if ignored:
-        one = len(ignored) == 1
-        console.note(f"{' and '.join(ignored)} {'applies' if one else 'apply'} only to container "
-                     f"packages; {repo_id} is a v5/v6 bundle with one launch config, so "
-                     f"{'it was' if one else 'they were'} ignored", marker="•")
-
     # An already-installed bundle serves from its own venv. The host toolchain (ttnn/vLLM versions)
     # is irrelevant — the bundle ships/builds its own — so nothing about the host is checked.
     entry = localdb.get(repo_id)
@@ -1764,7 +1855,9 @@ def serve(
             entry = localdb.get(repo_id) or entry  # re-read: the refresh may have updated the record
         elif not local_only and not no_update_check:
             _warn_if_update_available(repo_id, entry)
-        _serve_self_contained(entry, print_only=print_only, extra_args=extra_args)
+        _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
+                              profile=_bundle_profile(entry, repo_id, profile=profile,
+                                                      device_id=device_id, name=name))
         return
 
     if local_only:
@@ -1790,7 +1883,9 @@ def serve(
                                 revision=revision, resolved_revision=resolved)
     entry = localdb.get(repo_id)
     if entry and entry.get("self_contained"):
-        _serve_self_contained(entry, print_only=print_only, extra_args=extra_args)
+        _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
+                              profile=_bundle_profile(entry, repo_id, profile=profile,
+                                                      device_id=device_id, name=name))
 
 
 # ---------------------------------------------------------------------------- check
@@ -2814,19 +2909,68 @@ def logs(
         raise typer.Exit(code=code)
 
 
+def _thin_manifest(target: str) -> Optional[Manifest]:
+    """A v5/v6 bundle's manifest for ``profiles``: installed, a staged folder or its manifest file,
+    else (for an ``org/name`` that is not a pulled container package) the one on the Hub."""
+    from . import container_cli
+
+    entry = localdb.get(target)
+    if entry and entry.get("self_contained"):
+        return _installed_manifest(entry)
+    p = Path(target).expanduser()
+    if p.is_dir():
+        p = p / MANIFEST_NAME
+    if p.name == MANIFEST_NAME and p.is_file():
+        m = Manifest.from_json(p.read_text())
+        return None if m.is_container else m
+    if "/" in target and not p.exists() and container_cli.resolve_target(target) is None:
+        try:
+            m = hub.fetch_manifest(*_split_revision(target))
+        except Exception:  # noqa: BLE001 — not on the Hub: the container path says what to do
+            return None
+        return None if m.is_container else m
+    return None
+
+
+def _print_thin_profiles(target: str, m: Manifest) -> None:
+    if not m.thin_profiles:
+        console.note(f"{target} declares no serve profiles; it has one launch config "
+                     f"({m.device_count} chip(s)"
+                     + (f", mesh {m.mesh.topology}" if m.mesh and m.mesh.topology else "") + ")",
+                     marker="○")
+        return
+    default = m.default_thin_profile()
+    table = console.check_table()
+    for p in m.thin_profiles:
+        e = m.with_thin_profile(p.name)
+        mesh = e.mesh.topology if e.mesh and e.mesh.topology else "-"
+        console.check_row(table, "•", p.name + (" (default)" if p.name == default else ""),
+                          found=f"{e.device_count} chip(s) · {mesh}", need=p.description or "")
+    console.print_table(table)
+
+
 @app.command(rich_help_panel="Get models")
 def profiles(
     target: str = typer.Argument(
-        ..., help="A container package: org/name (pulled), or a manifest path."
+        ..., help="A container package or v6 bundle: org/name, a manifest path, or a staged "
+        "v6 bundle folder."
     ),
 ) -> None:
-    """Show a container package's serve profiles, and which one is the default.
+    """Show a model's serve profiles, and which one is the default.
 
-    One image serves every profile; pick one with `tt-model serve <id> --profile <name>`.
+    A container package's image, or a v6 bundle's install, serves every profile; pick one with
+    `tt-model serve <id> --profile <name>`.
     (`tt-model list` remains the inventory of locally installed bundles.)
     """
     from . import container_cli
 
+    try:
+        thin = _thin_manifest(target)
+    except ValueError as e:
+        raise _err(str(e))
+    if thin is not None:
+        _print_thin_profiles(target, thin)
+        return
     try:
         container_cli.list_containers(_require_container(target))
     except (container_cli.ContainerCliError, container.ContainerError) as e:
