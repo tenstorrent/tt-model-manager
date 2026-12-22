@@ -159,6 +159,7 @@ tt-model package-thin --out ./bundle --name <bundle-name> \
 | `--arch` | the card's ISA: `blackhole` or `wormhole_b0`. The one **fatal** compatibility gate |
 | `--arch-name` / `--main-class` | the HF architecture and adapter class, written to `vllm_metadata.json` |
 | `--weights <hf-id>` / `--weights-revision` | **pointer** to the weights, pinned. The weights are not embedded |
+| `--auxiliary-weights <hf-id>[@<rev>]` | *(repeatable)* another checkpoint the model loads (drafter, text encoder, VAE), also a pointer; see [Auxiliary weights](thin_packages.md#auxiliary-weights) |
 | `--tool-parser` / `--reasoning-parser` | serving capabilities; tool calling is unavailable without the first |
 | `--tt-config-json` / `--extra-arg` / `--env` | the validated serving configuration, verbatim |
 | `--verify '<stmt>'` | *(repeatable)* a `python -c` check run at the end of `install.sh` |

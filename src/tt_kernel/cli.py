@@ -38,6 +38,7 @@ from . import (
     packaging, probe, runtime,
 )
 from .manifest import (
+    AUXILIARY_WEIGHTS_ENV,
     DEFAULT_PORT,
     THIN_KINDS,
     check_thin_profiles,
@@ -778,6 +779,45 @@ def package(
                  wrap=False)
 
 
+def _parse_auxiliary_weights(values: List[str], weights: Optional[str]) -> List[WeightsRef]:
+    """Read ``package-thin --auxiliary-weights``: each ``REPO[@REVISION]`` or a JSON object.
+
+    The JSON form is a v5.1 container's ``auxiliary_weights`` entry (``WeightsSpec``), so the
+    same keys, and the same checks: namespaced ids and no repo declared twice.
+    """
+    if not values:
+        return []
+    if not weights:
+        raise _err("--auxiliary-weights needs --weights.")
+    from pydantic import ValidationError
+
+    from .container_manifest import WeightsSpec
+
+    refs: List[WeightsRef] = []
+    for raw in values:
+        text = raw.strip()
+        if text.startswith("{"):
+            try:
+                spec = WeightsSpec.model_validate(json.loads(text))
+            except (json.JSONDecodeError, ValidationError) as exc:
+                raise _err(f"--auxiliary-weights {raw!r} is not a valid weights object: {exc}")
+        else:
+            repo, _, rev = text.partition("@")
+            spec = WeightsSpec(repo=repo, revision=rev or None)
+        if "/" not in spec.repo:
+            raise _err(f"--auxiliary-weights must use namespaced HF ids (org/name), got "
+                       f"{spec.repo!r}.")
+        refs.append(WeightsRef(repo_id=spec.repo, revision=spec.revision,
+                               allow_patterns=spec.allow_patterns,
+                               ignore_patterns=spec.ignore_patterns))
+    repos = [weights] + [ref.repo_id for ref in refs]
+    duplicates = sorted({repo for repo in repos if repos.count(repo) > 1})
+    if duplicates:
+        raise _err(f"duplicate weight repositories across --weights/--auxiliary-weights: "
+                   f"{', '.join(duplicates)}.")
+    return refs
+
+
 # ------------------------------------------------------------------- package-thin (v6)
 @app.command(name="package-thin", rich_help_panel="Publish models",
              short_help="Package a v6 thin bundle (model.py + pip pins).")
@@ -840,6 +880,12 @@ def package_thin(
         "does not also pull wheels/ and vllm_models/."),
     weights_ignore: Optional[List[str]] = typer.Option(
         None, "--weights-ignore", help="Glob excluded from the weights prefetch (repeatable)."),
+    auxiliary_weights: Optional[List[str]] = typer.Option(
+        None, "--auxiliary-weights", help="An extra checkpoint the model loads besides --weights "
+        "(a drafter, text encoder, VAE, adapter), as REPO[@REVISION] or a JSON object "
+        '{"repo", "revision", "allow_patterns", "ignore_patterns"} (repeatable; order kept). '
+        "Fetched with the weights and exported to the server as TT_AUXILIARY_WEIGHTS, the same "
+        "as a v5.1 container's auxiliary_weights."),
     mesh_topology: Optional[str] = typer.Option(None, "--mesh", help='Device topology, e.g. "P150" / "1x4".'),
     mesh_fabric: Optional[str] = typer.Option(None, "--mesh-fabric", help="TT fabric configuration, e.g. FABRIC_1D."),
     device_count: int = typer.Option(1, "--device-count"),
@@ -949,6 +995,7 @@ def package_thin(
         allow_patterns=weights_allow or None,
         ignore_patterns=weights_ignore or None,
     ) if weights else None
+    auxiliary_refs = _parse_auxiliary_weights(auxiliary_weights or [], weights)
     tt_config: dict = {}
     if tt_config_json:
         try:
@@ -968,6 +1015,10 @@ def package_thin(
             raise _err(f"--env expects KEY=VALUE, got {kv!r}.")
         k, v = kv.split("=", 1)
         env_map[k] = v
+    if auxiliary_refs and AUXILIARY_WEIGHTS_ENV in env_map:
+        raise _err(f"--env {AUXILIARY_WEIGHTS_ENV}=... and --auxiliary-weights both set it; "
+                   "keep --auxiliary-weights (it is recorded in the manifest, so pull fetches "
+                   "and rm removes those weights).")
     mesh = Mesh(devices=device_count, topology=mesh_topology, fabric=mesh_fabric) \
         if (mesh_topology or mesh_fabric) else None
     if default_profile and not profiles_file:
@@ -1036,7 +1087,8 @@ def package_thin(
         vllm_wheel=Path(vllm_wheel).expanduser() if vllm_wheel else None,
         vllm_common_requirements=common_path,
         vllm_version=vllm_version, with_vllm=with_vllm,
-        weights=weights_block, device_count=device_count, mesh=mesh, env=env_map,
+        weights=weights_block, auxiliary_weights=auxiliary_refs,
+        device_count=device_count, mesh=mesh, env=env_map,
         serve_profiles=serve_profiles, default_profile=default_profile,
         resources=resources, capabilities=capabilities, readme=readme_path,
         provenance=provenance_path, python_version=python_version, pipeline_tag=task,
@@ -1083,6 +1135,8 @@ def package_thin(
         console.note(f"serves: {manifest.deps.app}  (uvicorn, kind={manifest.deps.kind})")
     if manifest.weights:
         console.note(f"weights (pointer): {manifest.weights.repo_id}", marker="•")
+    for ref in manifest.auxiliary_weights:
+        console.note(f"auxiliary weights (pointer): {ref.repo_id}", marker="•")
     card_task = manifest.card.pipeline_tag if manifest.card else None
     if card_task:
         console.note(f"task: {card_task}", marker="•")
@@ -1283,8 +1337,12 @@ def _materialize_and_record(
             # cache) instead of silently dropping them and refetching at load time.
             typer.echo(f"Downloading weights {manifest.weights.repo_id} ...")
             shared = runtime.uses_shared_hf_cache(dest, thin=manifest.is_thin)
-            weights_path = runtime.download_weights(
-                manifest.weights, runtime.serve_hub_cache(dest, thin=shared))
+            hub_cache = runtime.serve_hub_cache(dest, thin=shared)
+            weights_path = runtime.download_weights(manifest.weights, hub_cache)
+            # Same cache, so run.sh's prefetch and the model's own lookup find them offline.
+            for ref in manifest.auxiliary_weights:
+                typer.echo(f"Downloading auxiliary weights {ref.repo_id} ...")
+                runtime.download_weights(ref, hub_cache)
 
         run_script = dest / ((manifest.bundled.run_script if manifest.bundled else None) or "run.sh")
         localdb.record(repo_id, {
