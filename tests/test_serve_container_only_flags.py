@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
-"""`serve --profile` / `--name` on a v5/v6 bundle: ignored, but not silently."""
+"""`serve --profile` on a v5/v6 bundle without serve profiles: ignored, but not silently."""
 
 import pytest
 from typer.testing import CliRunner
@@ -24,20 +24,12 @@ def installed(monkeypatch, tmp_path):
                          "bundle_path": str(inst), "run_script": str(run_sh)})
 
 
-@pytest.mark.parametrize("flags, named", [
-    (["--profile", "batch32"], ["--profile"]),
-    (["--name", "b"], ["--name"]),
-    (["--profile", "batch32", "--name", "b"], ["--profile", "--name"]),
-])
-def test_container_only_flags_on_a_bundle_are_reported(installed, flags, named):
-    res = _runner.invoke(cli.app, ["serve", _ID, "--local-only", *flags])
+def test_profile_on_a_bundle_without_profiles_is_reported(installed):
+    res = _runner.invoke(cli.app, ["serve", _ID, "--local-only", "--profile", "batch32"])
     assert res.exit_code == 0, res.output
     out = " ".join(res.output.split())
-    one = len(named) == 1
-    assert ("applies only to container packages" if one else "apply only to container packages") in out
-    assert ("so it was ignored" if one else "so they were ignored") in out
-    for f in named:
-        assert f in out
+    assert "--profile applies only to container packages" in out
+    assert "so it was ignored" in out
 
 
 def test_no_note_without_those_flags(installed):
