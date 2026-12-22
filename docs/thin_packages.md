@@ -126,6 +126,18 @@ the generated `install.sh` and `run.sh`.
 > (`bash run.sh`); `tt-model serve` is the managed wrapper. The author does not write it.
 > `package-thin` generates it; the author writes `model.py`.
 
+`tt-model stop <bundle>` sends the server `SIGTERM` and waits `120` seconds. A server that exits
+in time closes its mesh itself. One that does not is killed, which leaves its chips dirty, so
+`stop` then resets them with `tt-smi -r <chips>`, as it does for a v5.1 container. The chips are
+the ones the server was given: `TT_VISIBLE_DEVICES` if set, else `TT_METAL_VISIBLE_DEVICES`, read
+from the server's environment before it is signalled. If neither names them, every chip is in
+scope. `tt-smi` comes from the bundle venv, else from `PATH`, because a bundle has no image to
+run it from. The reset runs only when every chip in scope is provably free, by the same checks a
+container `stop` uses (no container claims it, and a scan of every process, as root or through
+passwordless `sudo -n`, finds none holding it). Otherwise, or with no `tt-smi` found, `stop`
+warns, names the chips, and resets nothing: resetting a chip another server holds would wipe
+that server's mesh. A reset that ran is still best-effort; see issue #107.
+
 ## Serve profiles
 One install can serve more than one hardware shape, for example a 2-chip Blackhole setup and a
 single P150. Declare each shape as a **serve profile** with `package-thin --profiles <file>`, and
