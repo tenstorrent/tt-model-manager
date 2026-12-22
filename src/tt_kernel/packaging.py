@@ -35,6 +35,7 @@ from .manifest import (
     BundledPlatform,
     Capabilities,
     CardSpec,
+    Cohost,
     Deps,
     Entrypoint,
     Manifest,
@@ -798,6 +799,70 @@ echo "installed into $VENV (python $PYVER, interpreter under $HERE/.python)"
 """
 
 
+# run.sh's weights resolver (stdin of `python -`): argv is the primary spec, its revision, a
+# comma-separated list of auxiliary `repo@rev` specs, and the allow/ignore patterns as JSON.
+_RESOLVE_WEIGHTS_PY = r"""import json
+import os
+import re
+import sys
+from pathlib import Path
+
+from huggingface_hub import snapshot_download
+
+
+def resolve(spec, revision="", patterns=None):
+    local = Path(spec).expanduser()
+    if local.is_dir():
+        return str(local.resolve())
+    if not revision and "@" in spec:
+        spec, revision = spec.rsplit("@", 1)
+    path = snapshot_download(
+        spec,
+        revision=revision or None,
+        local_files_only=os.environ.get("HF_HUB_OFFLINE") == "1",
+        **(patterns or {}),
+    )
+    if revision and re.fullmatch(r"[0-9a-fA-F]{40}", revision) and Path(path).name != revision:
+        raise SystemExit(f"resolved {spec} to {Path(path).name}, expected {revision}")
+    return path
+
+
+target = resolve(sys.argv[1], sys.argv[2], json.loads(sys.argv[4]))
+for auxiliary in filter(None, (item.strip() for item in sys.argv[3].split(","))):
+    resolve(auxiliary)
+print(target)
+"""
+
+# run.sh's tt-cohost group config (stdin of `python -I -`): argv is the base port, MESH_DEVICE, the
+# tt config JSON and the members JSON. Same shape as launchers.CohostLauncher.group_config.
+_COHOST_CONFIG_PY = """import json
+import sys
+
+port, mesh, tt_config, members = int(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3]), json.loads(sys.argv[4])
+for m in members:
+    m["port"] = port + m.pop("port_offset")
+print(json.dumps({"cohost_config_version": 1, "mesh_device": mesh, "tt_config": tt_config,
+                  "status_port": max(m["port"] for m in members) + 1, "members": members}))
+"""
+
+def cohost_group_members(cohost: Cohost) -> List[Dict[str, object]]:
+    """The members of tt-cohost's group config, with ``port_offset`` still in place of ``port``.
+
+    A member's pinned ``revision`` becomes vLLM's ``--revision``/``--tokenizer-revision`` (as the
+    ``vllm`` kind's run.sh passes them); the vllm_metadata keys stay out of tt-cohost's config.
+    """
+    out = []
+    for mem in cohost.members:
+        args = [str(a) for a in mem.get("args") or []]
+        if mem.get("revision") and mem.get("kind") == "vllm":
+            args += ["--revision", str(mem["revision"]), "--tokenizer-revision", str(mem["revision"])]
+        out.append({"name": mem["name"], "kind": mem["kind"], "model": mem.get("model", ""),
+                    "args": args, "env": dict(mem.get("env") or {}),
+                    "kv_tokens": int(mem.get("kv_tokens", 0)), "app": mem.get("app", ""),
+                    "preload": mem.get("preload", ""), "port_offset": int(mem.get("port_offset", 0))})
+    return out
+
+
 def render_run_sh(manifest: Manifest) -> str:
     """A standalone launcher that wires the engine env and serves the model.
 
@@ -812,6 +877,9 @@ def render_run_sh(manifest: Manifest) -> str:
     absent — ``tt-model serve`` is the managed path, this is the raw one.
     """
     is_dit_kind = manifest.deps is not None and manifest.deps.kind != "vllm"
+    is_cohost = is_dit_kind and manifest.deps.kind == "cohost"
+    if is_cohost and manifest.deps.cohost is None:
+        raise ValueError("render_run_sh: kind='cohost' requires deps.cohost (its members).")
     # v6 weights go in the shared HF cache so an update or a second bundle reuses them.
     hf_home_line = (
         'export HF_HOME="${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}"  # shared HF cache'
@@ -874,7 +942,7 @@ export TT_METAL_VISIBLE_DEVICES
     # The tt_transformers adapter reads HF_MODEL from the env (not vLLM's --model).
     hf_export = ""
     weights_rev = manifest.weights.revision if manifest.weights else None
-    if weights:
+    if weights and not is_cohost:
         hf_export = f'export HF_MODEL="${{HF_MODEL:-{weights}}}"\n'
         if weights_rev:
             hf_export += (
@@ -883,43 +951,14 @@ export TT_METAL_VISIBLE_DEVICES
             )
     weight_prefetch = ""
     if weights and not is_dit_kind:
-        weight_prefetch = r'''# Resolve pinned weights before vLLM opens the device.
-resolved_hf_model="$("$PYBIN" - "$HF_MODEL" __TT_WEIGHT_REVISION_ARG__ "${TT_AUXILIARY_WEIGHTS:-}" __TT_WEIGHT_PATTERNS_ARG__ <<'PY'
-import json
-import os
-import re
-import sys
-from pathlib import Path
-
-from huggingface_hub import snapshot_download
-
-
-def resolve(spec, revision="", patterns=None):
-    local = Path(spec).expanduser()
-    if local.is_dir():
-        return str(local.resolve())
-    if not revision and "@" in spec:
-        spec, revision = spec.rsplit("@", 1)
-    path = snapshot_download(
-        spec,
-        revision=revision or None,
-        local_files_only=os.environ.get("HF_HUB_OFFLINE") == "1",
-        **(patterns or {}),
-    )
-    if revision and re.fullmatch(r"[0-9a-fA-F]{40}", revision) and Path(path).name != revision:
-        raise SystemExit(f"resolved {spec} to {Path(path).name}, expected {revision}")
-    return path
-
-
-target = resolve(sys.argv[1], sys.argv[2], json.loads(sys.argv[4]))
-for auxiliary in filter(None, (item.strip() for item in sys.argv[3].split(","))):
-    resolve(auxiliary)
-print(target)
-PY
-)"
-export HF_MODEL="$resolved_hf_model"
-export MODEL_WEIGHTS_DIR="$resolved_hf_model"
-'''
+        weight_prefetch = (
+            "# Resolve pinned weights before vLLM opens the device.\n"
+            'resolved_hf_model="$("$PYBIN" - "$HF_MODEL" __TT_WEIGHT_REVISION_ARG__ '
+            '"${TT_AUXILIARY_WEIGHTS:-}" __TT_WEIGHT_PATTERNS_ARG__ <<\'PY\'\n'
+            + _RESOLVE_WEIGHTS_PY + 'PY\n)"\n'
+            'export HF_MODEL="$resolved_hf_model"\n'
+            'export MODEL_WEIGHTS_DIR="$resolved_hf_model"\n'
+        )
         revision_arg = '"${TT_MODEL_WEIGHTS_REVISION:-}"' if weights_rev else '""'
         # The same allow/ignore patterns `pull --with-weights` passes (runtime.download_weights).
         patterns = {
@@ -929,6 +968,13 @@ export MODEL_WEIGHTS_DIR="$resolved_hf_model"
         weight_prefetch = weight_prefetch.replace(
             "__TT_WEIGHT_REVISION_ARG__", revision_arg
         ).replace("__TT_WEIGHT_PATTERNS_ARG__", shlex.quote(json.dumps(patterns)))
+    if is_cohost and manifest.weight_refs:
+        specs = [f"{w.repo_id}@{w.revision}" if w.revision else w.repo_id for w in manifest.weight_refs]
+        weight_prefetch = (
+            "# Resolve every member's pinned weights before the device host opens the mesh.\n"
+            f'"$PYBIN" - {shlex.quote(specs[0])} "" {shlex.quote(",".join(specs[1:]))} '
+            "'{}' >/dev/null <<'PY'\n" + _RESOLVE_WEIGHTS_PY + "PY\n"
+        )
     # The TT vLLM backend REQUIRES a supported batch size and a concrete block_size (its default
     # of 256 / None both fail), so always emit them — from the manifest's resources, with the
     # known-good tt_transformers defaults when unset.
@@ -981,7 +1027,33 @@ export MODEL_WEIGHTS_DIR="$resolved_hf_model"
     # concept) launches vLLM's OpenAI server as before. Any other v6 thin kind has no tokens/KV-
     # cache/continuous batching to hand vLLM, so it serves `deps.app` directly with uvicorn instead
     # — matching what the same-named v5.1 CONTAINER kind's TtDitServerLauncher.serve_argv() does.
-    if is_dit_kind:
+    if is_cohost:
+        # One process owns the chips and serves every member on base port + port_offset; the
+        # caller's --port (tt-model serve passes one) is that base, not an argument of the launcher.
+        tt_cfg_line = "" if profile_switch else \
+            f"_TT_TT_CONFIG={shlex.quote(json.dumps(_tt_additional_config(manifest)))}\n"
+        members_json = json.dumps(cohost_group_members(manifest.deps.cohost))
+        cmd_line = (
+            f'{tt_cfg_line}_TT_PORT="${{PORT:-8000}}"\n'
+            "_TT_ARGS=()\n"
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    --port) _TT_PORT="${2:?run.sh: --port needs a value}"; shift 2 ;;\n'
+            '    --port=*) _TT_PORT="${1#--port=}"; shift ;;\n'
+            '    *) _TT_ARGS+=("$1"); shift ;;\n'
+            "  esac\n"
+            "done\n"
+            'set -- ${_TT_ARGS[@]+"${_TT_ARGS[@]}"}\n'
+            "# The tt-cohost group config; an operator's own TT_COHOST_CONFIG wins.\n"
+            'if [ -z "${TT_COHOST_CONFIG:-}" ]; then\n'
+            f'  TT_COHOST_CONFIG="$("$PYBIN" -I - "$_TT_PORT" "$MESH_DEVICE" "$_TT_TT_CONFIG" '
+            f"{shlex.quote(members_json)} <<'PY'\n{_COHOST_CONFIG_PY}PY\n)\"\n"
+            "fi\n"
+            "export TT_COHOST_CONFIG\n"
+            "# Ready when the log says: cohost: all members ready\n"
+            'CMD=("$PYBIN" -m tt_cohost.launch "$@")'
+        )
+    elif is_dit_kind:
         # deps.app is author-controlled and ends up inside a bash array literal below — quote it
         # as a shell word (not just wrapped in "..."; double quotes don't stop $()/backtick command
         # substitution or embedded-quote breakout) rather than interpolating it raw.
@@ -1000,6 +1072,8 @@ export MODEL_WEIGHTS_DIR="$resolved_hf_model"
         # semicolons, command substitutions, and glob characters remain literal.
         argv = ["-m", "vllm.entrypoints.openai.api_server", "--model", weights, *serving_args]
         cmd_line = f'CMD=("$PYBIN" {" ".join(shlex.quote(a) for a in argv)} "$@")'
+    print_cohost = ("""  printf 'TT_COHOST_CONFIG=%s\\n  ' "$TT_COHOST_CONFIG"\n"""
+                    if is_cohost else "")
     return f"""#!/usr/bin/env bash
 # Serve this model on TT hardware. Assumes ./{INSTALL_SCRIPT} has been run.
 set -euo pipefail
@@ -1053,7 +1127,7 @@ fi
 if [ "${{TT_MODEL_PRINT:-0}}" = "1" ]; then
   printf 'LD_PRELOAD=%s TT_METAL_HOME=%s EXTRA_MODELS_DIR=%s MESH_DEVICE=%s HF_MODEL=%s\n  ' \\
     "$LD_PRELOAD" "$TT_METAL_HOME" "$EXTRA_MODELS_DIR" "$MESH_DEVICE" "${{HF_MODEL:-}}"
-  printf '%q ' "${{CMD[@]}}"; echo  # shell-quoted so the printed command pastes back intact
+{print_cohost}  printf '%q ' "${{CMD[@]}}"; echo  # shell-quoted so the printed command pastes back intact
   exit 0
 fi
 {weight_prefetch}exec "${{CMD[@]}}"
@@ -1105,9 +1179,11 @@ def _render_profile_switch(manifest: Manifest, *, launch_args: bool) -> str:
             if tt_cfg:
                 args += ["--additional-config", json.dumps({"tt": tt_cfg})]
         exports = "".join(f'      export {k}="{v}"\n' for k, v in env.items()) or "      :\n"
+        cohost_cfg = (f" _TT_TT_CONFIG={shlex.quote(json.dumps(_tt_additional_config(m)))}"
+                      if manifest.deps.kind == "cohost" else "")
         arm = (f"  {p.name})\n"
                f"    _TT_NCHIPS={nchips} _TT_FIRST_N={first_n} _TT_CHIPS={shlex.quote(chips)} "
-               f"_TT_MESH={shlex.quote(mesh)}\n"
+               f"_TT_MESH={shlex.quote(mesh)}{cohost_cfg}\n"
                f"    _tt_profile_env() {{\n{exports}    }}\n")
         if args:
             arm += f'    set -- {" ".join(shlex.quote(a) for a in args)} "$@"\n'
@@ -1373,6 +1449,45 @@ def pinned_ttnn_version(requirements_text: str) -> Optional[str]:
     return pins.get("ttnn")
 
 
+# Where a cohost bundle's tt-cohost comes from unless the author names another repo.
+COHOST_REPO = "https://github.com/jashansinghTT/tt-cohost"
+# A thin cohost member: the container schema's member keys plus its weights pin and its vLLM
+# registration (one vllm_models/<name>/vllm_metadata.json per vLLM member).
+COHOST_THIN_MEMBER_KEYS = ("revision", "arch_name", "main_class")
+
+
+def check_cohost_members(members: object) -> List[Dict[str, object]]:
+    """A ``kind: cohost`` bundle's members, validated; ValueError names the first problem.
+
+    The group rules are the container kind's (``launchers.CohostLauncher.members``: unique names
+    and port offsets, ``vllm``/``app`` kinds, vLLM members first). A thin vLLM member also needs
+    ``arch_name`` and ``main_class``, since run.sh registers models only through EXTRA_MODELS_DIR.
+    """
+    from .launchers import CohostLauncher, LauncherError
+
+    if not isinstance(members, list) or not all(isinstance(m, dict) for m in members):
+        raise ValueError("cohost members must be a list of mappings")
+    try:
+        CohostLauncher().members({"members": [
+            {k: v for k, v in m.items() if k not in COHOST_THIN_MEMBER_KEYS} for m in members]})
+    except LauncherError as exc:
+        raise ValueError(str(exc)) from None
+    for m in members:
+        if m["kind"] == "vllm" and not (m.get("arch_name") and m.get("main_class")):
+            raise ValueError(f"member {m['name']}: a vllm member needs arch_name and main_class "
+                             "(its vllm_metadata.json registration)")
+        if m["kind"] == "vllm" and ":" not in str(m["main_class"]):
+            raise ValueError(f"member {m['name']}: main_class must be 'module:Class'")
+        if m["kind"] == "app" and (m.get("arch_name") or m.get("main_class") or m.get("revision")):
+            raise ValueError(f"member {m['name']}: arch_name, main_class and revision are for "
+                             "vllm members; an app member loads its own weights")
+    return [dict(m) for m in members]
+
+
+def _cohost_requirement(repo: str, sha: str) -> str:
+    return f"tt-cohost[vllm] @ git+{repo}@{sha}"
+
+
 def stage_thin_package(
     staged: Path,
     *,
@@ -1407,6 +1522,7 @@ def stage_thin_package(
     python_version: str = "3.12",
     tt_metal_version: str = "unknown",
     pipeline_tag: Optional[str] = None,
+    cohost: Optional[Cohost] = None,
 ) -> Manifest:
     """Materialize a v6 "thin" bundle (issue #29) and return its manifest.
 
@@ -1435,12 +1551,38 @@ def stage_thin_package(
     (fastapi/uvicorn/pydantic/pillow) is merged into ``requirements.txt`` here the same way: an
     author-supplied version of one of them wins, a missing one is appended.
 
+    ``kind="cohost"`` packages a group served by tt-cohost (``cohost``: its pin and members, see
+    ``Cohost``): tt-cohost is pinned in ``requirements.txt``, every vLLM member is registered in
+    ``vllm_models/<member>/``, the members' weights become ``weights`` + ``auxiliary_weights``, and
+    vLLM is installed when any member is a vLLM one. ``weights`` and ``app`` are not taken.
+
     ``pipeline_tag`` (the Hub task) is recorded in ``deps.card``; omitted, it is the kind's default.
     """
     if kind not in THIN_KINDS:
         raise ValueError(f'kind={kind!r} is not supported; use one of {THIN_KINDS}.')
     task = check_pipeline_tag(pipeline_tag) if pipeline_tag else thin_default_pipeline_tag(kind)
-    if kind == "vllm":
+    auxiliary_weights: List[WeightsRef] = []
+    if kind == "cohost":
+        if cohost is None:
+            raise ValueError('kind="cohost" requires cohost (the tt-cohost pin and the members).')
+        if not re.fullmatch(r"[0-9a-f]{40}", cohost.sha):
+            raise ValueError(f"cohost sha {cohost.sha!r} must be a full 40-character commit sha")
+        members = check_cohost_members(cohost.members)
+        has_vllm = any(m["kind"] == "vllm" for m in members)
+        if app is not None or vllm_metadata is not None or weights is not None:
+            raise ValueError('kind="cohost" takes its weights and registrations from its members; '
+                             "do not pass app, vllm_metadata or weights.")
+        if with_vllm != has_vllm:
+            raise ValueError(f'kind="cohost": with_vllm must be {has_vllm} for these members '
+                             "(vLLM is installed exactly when a member is a vllm one).")
+        refs = [WeightsRef(repo=str(m["model"]), revision=m.get("revision"))
+                for m in members if m["kind"] == "vllm"]
+        weights, auxiliary_weights = (refs[0], refs[1:]) if refs else (None, [])
+        if not pipeline_tag and not has_vllm:
+            task = None
+    elif cohost is not None:
+        raise ValueError(f'kind={kind!r} takes no cohost block.')
+    elif kind == "vllm":
         if vllm_metadata is None:
             raise ValueError('kind="vllm" requires vllm_metadata (main_class + arch).')
         if app is not None:
@@ -1506,6 +1648,15 @@ def stage_thin_package(
             shutil.copy2(requirements, staged / REQUIREMENTS)
         else:
             (staged / REQUIREMENTS).write_text(_THIN_REQUIREMENTS_TEMPLATE)
+    elif kind == "cohost":
+        text = Path(requirements).read_text() if requirements is not None else _THIN_REQUIREMENTS_TEMPLATE
+        if _merge_default_packages(text, ("tt-cohost",)) == text:
+            raise ValueError("requirements already name tt-cohost; the cohost pin (repo + sha) "
+                             "is the one source of its version")
+        sep = "" if text.endswith("\n") else "\n"
+        (staged / REQUIREMENTS).write_text(
+            f"{text}{sep}# The co-host runtime, pinned to a commit; no dependencies of its own.\n"
+            f"{_cohost_requirement(cohost.repo, cohost.sha)}\n")
     else:
         from .launchers import TtDitServerLauncher
 
@@ -1590,6 +1741,15 @@ def stage_thin_package(
         entrypoint = Entrypoint(
             **{"class": vllm_metadata["main_class"], "arch_name": vllm_metadata["arch"]}
         )
+    elif kind == "cohost":
+        # One registration per vLLM member; the plugin scans every child of EXTRA_MODELS_DIR.
+        for m in cohost.members:
+            if m["kind"] == "vllm":
+                (staged / METADATA_DIR / str(m["name"])).mkdir(parents=True, exist_ok=True)
+                (staged / METADATA_DIR / str(m["name"]) / VLLM_METADATA_NAME).write_text(
+                    json.dumps({"arch": m["arch_name"], "main_class": m["main_class"]}, indent=2))
+        # tt_cohost imports only the standard library at module level, so this is safe pre-LD_PRELOAD.
+        verify = ["import tt_cohost.launch", *(verify or [])]
 
     deps = Deps(
         python=python_version,
@@ -1607,6 +1767,7 @@ def stage_thin_package(
         verify=list(verify or []),
         kind=kind,
         app=app,
+        cohost=cohost,
         card=CardSpec(pipeline_tag=task) if task else None,
     )
     manifest = Manifest(
@@ -1621,6 +1782,7 @@ def stage_thin_package(
             hostname=socket.gethostname(),
         ),
         weights=weights,
+        auxiliary_weights=auxiliary_weights,
         entrypoint=entrypoint,
         mesh=mesh,
         env=env or {},

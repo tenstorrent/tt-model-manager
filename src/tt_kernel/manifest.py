@@ -21,7 +21,7 @@ runs is the venv's, not the host's, so no host tt-metal/version check applies.
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
@@ -145,11 +145,13 @@ class Vllm(BaseModel):
 # Every value ``Deps.kind`` accepts. Kept as a single source of truth so the CLI (fail-fast, a
 # clean error before any staging work happens) and ``stage_thin_package``/``render_run_sh``
 # (defense-in-depth for callers that build a ``Deps`` directly) validate against the same list.
-THIN_KINDS = ("vllm", "tt-dit-server")
+THIN_KINDS = ("vllm", "tt-dit-server", "cohost")
 
 # A thin kind's task when the author states none (as the container launchers' DEFAULT_PIPELINE_TAG).
-# A tt-dit-server app's API is its author's own, so it has no default.
-THIN_DEFAULT_PIPELINE_TAG: Dict[str, Optional[str]] = {"vllm": "text-generation"}
+# A tt-dit-server app's API is its author's own, so it has no default; a cohost group's is its vLLM
+# members' (an app-only group gets none: see packaging.stage_thin_package).
+THIN_DEFAULT_PIPELINE_TAG: Dict[str, Optional[str]] = {"vllm": "text-generation",
+                                                       "cohost": "text-generation"}
 
 # A Hub task id's shape ("text-to-image"); not a closed list, since the Hub adds tasks.
 _PIPELINE_TAG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -169,6 +171,23 @@ def check_pipeline_tag(tag: str) -> str:
             "e.g. text-generation, text-to-image, text-to-speech."
         )
     return norm
+
+
+class Cohost(BaseModel):
+    """How a ``kind: cohost`` v6 thin bundle serves several members from one process.
+
+    The v6 analog of the v5.1 container kind (``launchers.CohostLauncher``): the bundle's one venv
+    holds every member's code, vLLM and the plugin, plus the ``tt-cohost`` runtime installed from
+    ``repo`` at ``sha`` (a pinned ``requirements.txt`` line). ``members`` keep the container
+    schema's member keys (``name``, ``kind``, ``model``, ``port_offset``, ``args``, ``env``,
+    ``kv_tokens``, ``app``, ``preload``) plus ``revision`` (the member's pinned weights) and, for a
+    vLLM member, ``arch_name``/``main_class`` (its ``vllm_models/<name>/vllm_metadata.json``).
+    ``run.sh`` turns them into tt-cohost's group config at serve, where the base port is known.
+    """
+
+    repo: str
+    sha: str
+    members: List[Dict[str, Any]]
 
 
 class Deps(BaseModel):
@@ -237,6 +256,8 @@ class Deps(BaseModel):
     # The ASGI entrypoint ("module:attribute") a "tt-dit-server" kind serves with uvicorn — the v6
     # analog of ContainerSpec.runtime["app"]. Unused (must be None) for kind="vllm".
     app: Optional[str] = None
+    # The tt-cohost pin and the group's members for kind="cohost" (None for every other kind).
+    cohost: Optional[Cohost] = None
     # The v6 analog of ContainerSpec.card. None means "cannot tell", not "no task".
     card: Optional["CardSpec"] = None
 
@@ -246,6 +267,8 @@ class Deps(BaseModel):
         data = handler(self)
         if not self.custom_ops:
             data.pop("custom_ops", None)
+        if self.cohost is None:
+            data.pop("cohost", None)
         if self.card is None:
             data.pop("card", None)
         return data
@@ -302,6 +325,9 @@ def check_thin_profiles(
         if kind == "tt-dit-server" and p.extra_args:
             raise ValueError(f"profile {p.name!r}: kind tt-dit-server serves its app with uvicorn "
                              "and takes no extra_args")
+        if kind == "cohost" and p.extra_args:
+            raise ValueError(f"profile {p.name!r}: kind cohost takes no extra_args; put a "
+                             "member's vLLM arguments in its args")
 
 
 class Mesh(BaseModel):
