@@ -1690,9 +1690,9 @@ def _bundle_launcher(mani: Optional[Manifest]):
     return KINDS.get(kind) or KINDS["vllm-plugin"]
 
 
-def _wait_ready_log(log_file: Path, proc: subprocess.Popen, probe: str, timeout_s: int,
-                    on_line) -> "container.ReadyResult":
-    """Follow ``log_file`` until ``probe`` appears, ``proc`` exits, or ``timeout_s`` passes."""
+def _wait_ready_log(log_file: Path, alive, probe: str, timeout_s: int,
+                    on_line=None) -> "container.ReadyResult":
+    """Follow ``log_file`` until ``probe`` appears, ``alive()`` turns false, or ``timeout_s`` passes."""
     import time
     from collections import deque
 
@@ -1701,12 +1701,13 @@ def _wait_ready_log(log_file: Path, proc: subprocess.Popen, probe: str, timeout_
     buf = ""
     with open(log_file, errors="replace") as f:  # universal newlines: tqdm's \r ends a line too
         while True:
-            exited = proc.poll() is not None  # before the read, so the last output is seen
+            exited = not alive()  # before the read, so the last output is seen
             chunk = f.read()
             *lines, buf = (buf + chunk).split("\n")
             for line in lines:
                 tail.append(line)
-                on_line(line)
+                if on_line is not None:
+                    on_line(line)
                 if probe in line:
                     return container.ReadyResult(True, False, list(tail)[-20:],
                                                  time.monotonic() - started)
@@ -1744,7 +1745,7 @@ def _serve_and_watch(entry: dict, argv: List[str], env: dict, extra_args: List[s
             view.done("server started", f"pid {proc.pid}" + (
                 f" · chips {env[container.CLAIM_ENV]}" if container.CLAIM_ENV in env else ""))
             view.begin("waiting for the engine", placeholder=True)
-            result = _wait_ready_log(log_file, proc, probe, timeout_s,
+            result = _wait_ready_log(log_file, lambda: proc.poll() is None, probe, timeout_s,
                                      container_cli._feed(tracker, view))
             if result.ready:
                 if view.active:
@@ -3482,9 +3483,22 @@ def version() -> None:
 
 
 # -------------------------------------------------------------------------- deploy
-deploy_app = typer.Typer(help="Serve several container packages side by side, from one file.",
+deploy_app = typer.Typer(help="Serve several models (container packages or v6 bundles) side by "
+                         "side, from one file.",
                          no_args_is_help=True)
 app.add_typer(deploy_app, name="deploy", rich_help_panel="Run a model")
+
+
+def _deploy_manifest(model: str) -> Manifest:
+    """A deployment instance's model: an installed v5/v6 bundle, else a pulled container package."""
+    entry = localdb.get(model)
+    if entry and entry.get("self_contained"):
+        m = _installed_manifest(entry)
+        if m is None:
+            raise _err(f"{model} is installed but its manifest is unreadable. "
+                       f"Re-install it:  tt-model pull {model}")
+        return m
+    return _require_container(model)
 
 
 def _deploy_plan(file: str):
@@ -3492,9 +3506,11 @@ def _deploy_plan(file: str):
 
     try:
         dep = deploy.load(file)
-        manifests = {i.model: _require_container(i.model) for i in dep.instances}
+        manifests = {i.model: _deploy_manifest(i.model) for i in dep.instances}
         inventory = container.all_device_ids()
-        claimed = container._claimed_devices(inventory)
+        # A deployment of bundles only needs no docker to see what is in use.
+        claimed = container._claimed_devices(
+            inventory, docker_optional=all(m.container is None for m in manifests.values()))
         if claimed is None:
             raise _err("could not tell which chips are in use (docker ps/inspect failed); refusing to plan")
         placements = deploy.plan(dep, manifests, inventory=inventory, claimed=claimed,
@@ -3508,7 +3524,7 @@ def _deploy_plan(file: str):
 
 def _plan_table(placements) -> None:
     cells = [["NAME", "MODEL", "PROFILE", "CHIPS", "ENDPOINT"]] + [
-        [p.instance.name, p.instance.model, p.profile, ",".join(map(str, p.chips)),
+        [p.instance.name, p.instance.model, p.profile or "-", ",".join(map(str, p.chips)),
          f"http://127.0.0.1:{p.port}"] for p in placements]
     widths = [max(len(c[i]) for c in cells) for i in range(5)]
     for c in cells:
@@ -3527,7 +3543,6 @@ def deploy_up(
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     from . import container_cli
-    from .launchers import launcher_for
 
     dep, placements = _deploy_plan(file)
     _plan_table(placements)
@@ -3540,15 +3555,24 @@ def deploy_up(
     try:
         for p in placements:
             try:
+                if p.bundle:
+                    _serve_self_contained(
+                        localdb.get(p.instance.model), print_only=False, detach=True,
+                        extra_args=[*p.instance.args, "--port", str(p.port)],
+                        profile=p.profile or None, device_id=",".join(map(str, p.chips)),
+                        instance=p.instance.name)
+                    started.append(p)
+                    continue
                 container_cli.serve_container(
                     p.manifest, profile_name=p.profile, port=p.port, device_id=",".join(map(str, p.chips)),
                     instance=p.instance.name, detach=True, target=p.instance.model,
                     extra_args=p.instance.args, source=Path(p.instance.model).parent
                     if Path(p.instance.model).is_file() else container_cli.pull_dir(p.instance.model))
             except Exception as e:  # noqa: BLE001 - whatever stopped it, the rest is rolled back or kept
+                why = "see above" if isinstance(e, (typer.Exit, click.exceptions.Exit)) else str(e)
                 if not keep_going:
-                    raise _err(f"{dep.name}: could not start {p.instance.name}: {e}") from e
-                failed.append((p, f"could not start: {e}"))
+                    raise _err(f"{dep.name}: could not start {p.instance.name}: {why}") from e
+                failed.append((p, f"could not start: {why}"))
                 continue
             started.append(p)
         if started:
@@ -3558,14 +3582,13 @@ def deploy_up(
             with console.step(f"waiting for {len(started)} instance(s) to be ready") as st, \
                     ThreadPoolExecutor(len(started)) as pool:
                 try:
-                    waits = {pool.submit(container.wait_ready, p.container,
-                                         launcher_for(p.manifest.container.kind).ready_probe(p.manifest),
-                                         timeout_s=timeout): p for p in started}
+                    waits = {pool.submit(_deploy_wait, p, timeout): p for p in started}
                     for fut in as_completed(waits):
                         p, res = waits[fut], fut.result()
                         if res.ready:
                             continue
-                        diag = diagnose_boot(res.tail, exited=res.exited, target=p.instance.model)
+                        diag = diagnose_boot(res.tail, exited=res.exited, target=p.instance.model,
+                                             noun="server" if p.bundle else "container")
                         failed.append((p, summarize(diag, res.tail)))
                         not_ready.append(p)
                         if not keep_going:
@@ -3600,11 +3623,28 @@ def deploy_up(
                    "were stopped; kept the rest (--keep-going)")
 
 
+def _deploy_wait(p, timeout_s: int) -> "container.ReadyResult":
+    """Wait for one started instance of a deployment to report ready."""
+    if p.bundle:
+        entry = localdb.get(p.instance.model)
+        return _wait_ready_log(_serve_file(entry, p.instance.name, SERVE_LOG_FILE),
+                               lambda: _bundle_server(entry, p.instance.name) is not None,
+                               _bundle_launcher(p.manifest).ready_probe(p.manifest), timeout_s)
+    from .launchers import launcher_for
+
+    return container.wait_ready(p.container,
+                                launcher_for(p.manifest.container.kind).ready_probe(p.manifest),
+                                timeout_s=timeout_s)
+
+
 def _deploy_rollback(started) -> None:
     """Stop what this deploy started, and remove the containers that already exited."""
     from . import container_cli
 
     for p in reversed(started):
+        if p.bundle:
+            _stop_self_contained(localdb.get(p.instance.model), p.instance.name)
+            continue
         container_cli.stop_container(p.manifest, profile_name=p.profile, instance=p.instance.name)
         if container.container_exists(p.container) and not container.is_running(p.container):
             container.remove(p.container, force=True)
@@ -3618,6 +3658,10 @@ def deploy_down(file: str = typer.Argument(..., help="Deployment file (YAML)."))
     try:
         dep = deploy.load(file)
         for inst in dep.instances:
+            entry = localdb.get(inst.model)
+            if entry and entry.get("self_contained"):
+                _stop_self_contained(entry, inst.name)
+                continue
             container_cli.stop_container(_require_container(inst.model), profile_name=inst.profile,
                                          instance=inst.name)
     except (deploy.DeployError, container_cli.ContainerCliError, container.ContainerError) as e:
@@ -3633,15 +3677,22 @@ def deploy_status(file: str = typer.Argument(..., help="Deployment file (YAML)."
         dep = deploy.load(file)
         # by container name (model, profile and instance), as `deploy down` stops them: an instance
         # name alone could match another deployment's server, or one started by hand with --name
+        # (a bundle instance by its install and instance name)
         wanted = {}
         for i in dep.instances:
-            m = _require_container(i.model)
-            assert m.container is not None
+            m = _deploy_manifest(i.model)
+            if m.container is None:
+                wanted[("bundle", i.model, i.name)] = i.name
+                continue
             wanted[container.container_name(m, m.container.resolve_profile(i.profile), i.name)] = i.name
     except (deploy.DeployError, container_cli.ContainerCliError, container.ContainerError, ValueError) as e:
         raise _err(str(e))
-    rows = [r for r in _running_servers() if r["name"] in wanted]
-    running = {wanted[r["name"]] for r in rows}
+
+    def key(r):
+        return ("bundle", r["repo"], r["instance"]) if r.get("kind") == "bundle" else r["name"]
+
+    rows = [r for r in _running_servers() if key(r) in wanted]
+    running = {wanted[key(r)] for r in rows}
     for r in rows:
         console.raw(f"  ✓ {r['instance']:<16} {r['repo']}  chips {r['chips'] or '-'}  {r['url'] or '-'}")
     for n in sorted(set(wanted.values()) - running):

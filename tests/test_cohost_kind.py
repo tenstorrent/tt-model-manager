@@ -202,7 +202,7 @@ def test_deploy_reserves_a_cohost_instance_whole_port_range(gapped, tmp_path, mo
                                      "  - {name: next, model: org/next}\n")
     monkeypatch.setattr(cli, "_require_container", lambda model: gapped if model == "org/group" else small)
     monkeypatch.setattr(container, "all_device_ids", lambda: [0, 1, 2, 3, 4])
-    monkeypatch.setattr(container, "_claimed_devices", lambda inventory: set())
+    monkeypatch.setattr(container, "_claimed_devices", lambda inventory, **kw: set())
     monkeypatch.setattr(container, "chip_boards", lambda: {0: "A", 1: "A", 2: "B", 3: "B", 4: "C"})
     monkeypatch.setattr(container, "port_is_free", lambda port: True)
     monkeypatch.setattr(container, "free_hugepages_1g", lambda: 16)
