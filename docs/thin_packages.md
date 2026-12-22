@@ -189,6 +189,9 @@ tt-model stop you/mymodel --name a   # without --name: every instance
 Serving a name that is already running is refused. `logs` without `--name` shows the unnamed
 instance, or the first named one when there is no unnamed one.
 
+`tt-model deploy up <file>` places several instances at once, of bundles and container packages
+alike, and waits for all of them (see [multi_model.md](multi_model.md)).
+
 ## Serve profiles
 One install can serve more than one hardware shape, for example a 2-chip Blackhole setup and a
 single P150. Declare each shape as a **serve profile** with `package-thin --profiles <file>`, and

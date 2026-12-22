@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
-"""A deployment: several container packages served side by side on one host, from one file.
+"""A deployment: several models served side by side on one host, from one file.
+
+A model is a pulled container package or an installed v5/v6 bundle; both are placed alike.
 
 Each instance is its own server process, so instances never share a chip: only one process
 can open a chip. The planner gives every instance its own chips (whole boards for a
@@ -53,6 +55,11 @@ class Placement:
     port: int
 
     @property
+    def bundle(self) -> bool:
+        """A v5/v6 bundle (a host process), not a container package."""
+        return self.manifest.container is None
+
+    @property
     def container(self) -> str:
         spec = self.manifest.container
         assert spec is not None
@@ -93,6 +100,20 @@ def load(path: str) -> Deployment:
     return Deployment(name=str(raw.get("deployment") or Path(path).stem), instances=out)
 
 
+def _shape(m: Manifest, profile_name: Optional[str], ports_needed):
+    """``(profile, chips, ports)`` one instance of ``m`` needs: a container package's serve
+    profile, or a v6 bundle's (``""`` for a bundle with one launch config)."""
+    if m.container is not None:
+        profile = m.container.resolve_profile(profile_name)
+        return (profile.name, hardware_chip_count(profile.hardware or "") or 1,
+                max(1, int(ports_needed(m, profile))))
+    if profile_name and not m.thin_profiles:
+        raise ValueError(f"no serve profile named {profile_name!r}; this bundle declares none")
+    name = profile_name or m.default_thin_profile() or ""
+    shaped = m.with_thin_profile(name) if name else m
+    return name, max(int(shaped.device_count or 1), 1), 1
+
+
 def plan(dep: Deployment, manifests: Dict[str, Manifest], *, inventory: Sequence[int],
          claimed: Set[int], boards: Dict[int, str], port_free, free_hugepages: Optional[int],
          ports_needed=lambda manifest, profile: 1) -> List[Placement]:
@@ -107,15 +128,10 @@ def plan(dep: Deployment, manifests: Dict[str, Manifest], *, inventory: Sequence
     for inst in dep.instances:
         container.check_instance_name(inst.name)
         m = manifests[inst.model]
-        spec = m.container
-        if spec is None:
-            raise DeployError(f"{inst.name}: {inst.model} is not a container package")
         try:
-            profile = spec.resolve_profile(inst.profile)
+            resolved.append((inst, m, *_shape(m, inst.profile, ports_needed)))
         except ValueError as e:
             raise DeployError(f"{inst.name}: {e}") from None
-        count = hardware_chip_count(profile.hardware or "") or 1
-        resolved.append((inst, m, profile.name, count, max(1, int(ports_needed(m, profile)))))
 
     chips_of: Dict[str, List[int]] = {}
     for inst, _, _, count, _ in resolved:  # explicit pins first, so auto picks route around them

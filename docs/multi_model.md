@@ -1,7 +1,8 @@
 # Running several models on one box
 
-`tt-model deploy` serves several container packages side by side from one file. Each
-instance gets its own chips and its own port, so every model has its own endpoint.
+`tt-model deploy` serves several models side by side from one file: pulled container packages,
+installed v6 bundles, or a mix. Each instance gets its own chips and its own port, so every
+model has its own endpoint.
 
 ## The rule: one process per chip
 
@@ -17,7 +18,10 @@ never share a chip. The planner gives each one:
   `tt-smi -r` before its next use, and a reset of the whole box stops every server on it.
 - **its own port**, skipping ports that are in use and ports other services on the box
   use (tt-studio, telemetry).
-- **its own container name**, `tt-model-<name>-<profile>.<instance>`.
+- **its own container name**, `tt-model-<name>-<profile>.<instance>`, or for a v6 bundle its
+  own named instance of the install (see
+  [thin_packages.md](thin_packages.md#several-instances)), fenced to its chips with
+  `TT_VISIBLE_DEVICES`.
 
 It refuses a plan that cannot run before anything starts:
 
@@ -42,8 +46,8 @@ instances:
 | key | meaning |
 |---|---|
 | `name` | instance name; also what `--name` takes in `stop`, `logs`, `check` |
-| `model` | a pulled container package (`org/name`) or a manifest path |
-| `profile` | serve profile; default: the package's default |
+| `model` | a pulled container package (`org/name`) or a manifest path, or an installed v6 bundle (`org/name`; `tt-model pull` it first) |
+| `profile` | serve profile; default: the package's (or bundle's) default. A bundle without serve profiles takes none |
 | `chips` | list of chip ids, or `auto` (default) |
 | `port` | host port, or `auto` (default, from 20000 up) |
 | `args` | extra server arguments, as for `tt-model serve` |
