@@ -126,6 +126,28 @@ the generated `install.sh` and `run.sh`.
 > (`bash run.sh`); `tt-model serve` is the managed wrapper. The author does not write it.
 > `package-thin` generates it; the author writes `model.py`.
 
+## Auxiliary weights
+A model that loads more than one checkpoint (a speculative-decoding drafter, a text encoder, a
+VAE, an adapter) declares the extra ones with `--auxiliary-weights`, once per checkpoint, in the
+order the model expects them. This is the thin-bundle form of a v5.1 container's
+`auxiliary_weights:` list, and it behaves the same way:
+
+- **Form.** `<org>/<name>` or `<org>/<name>@<revision>`, or a JSON object with the container
+  entry's keys: `{"repo": "<org>/<name>", "revision": "<sha>", "allow_patterns": [...],
+  "ignore_patterns": [...]}`. It needs `--weights`. Ids must be namespaced and no repo may be
+  declared twice across `--weights` and `--auxiliary-weights`.
+- **Manifest.** Recorded as `auxiliary_weights` in `tt_kernel_manifest.json`, pointers only, like
+  the main weights.
+- **Fetch.** `tt-model pull --with-weights` downloads each one (with its patterns) into the same
+  shared HF cache as the main weights. Otherwise `run.sh` fetches them before vLLM starts, again
+  with each entry's patterns.
+- **Environment.** `run.sh` exports `TT_AUXILIARY_WEIGHTS` with the value a v5.1 container's
+  launcher sets: comma-separated `repo@rev` (bare `repo` when unpinned), in declaration order. The
+  model's code resolves each entry from the HF cache by repo id and revision, so the same code
+  works in both formats. A value already in the environment wins. Do not also pass
+  `--env TT_AUXILIARY_WEIGHTS=...`; `package-thin` refuses the combination.
+- **Removal.** `tt-model rm --include-weights` removes them along with the main weights.
+
 ## Serve profiles
 One install can serve more than one hardware shape, for example a 2-chip Blackhole setup and a
 single P150. Declare each shape as a **serve profile** with `package-thin --profiles <file>`, and

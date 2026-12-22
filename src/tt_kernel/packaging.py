@@ -45,6 +45,7 @@ from .manifest import (
     Vllm,
     check_pipeline_tag,
     thin_default_pipeline_tag,
+    AUXILIARY_WEIGHTS_ENV,
     WEIGHTS_REVISION_ENV,
     WeightsRef,
     WheelArtifact,
@@ -881,10 +882,18 @@ export TT_METAL_VISIBLE_DEVICES
                 f'export {WEIGHTS_REVISION_ENV}='
                 f'"${{{WEIGHTS_REVISION_ENV}:-{weights_rev}}}"\n'
             )
+    # The declared auxiliary checkpoints, under the name and `repo@rev,...` value a v5.1
+    # container's launcher exports (launchers._auxiliary_env), so a model's code reads them the
+    # same way under both formats. A caller's own value still wins, as for HF_MODEL.
+    auxiliary = ",".join(f"{r.repo_id}@{r.revision}" if r.revision else r.repo_id
+                         for r in manifest.auxiliary_weights)
+    if auxiliary:
+        hf_export += (f'export {AUXILIARY_WEIGHTS_ENV}='
+                      f'"${{{AUXILIARY_WEIGHTS_ENV}:-{auxiliary}}}"\n')
     weight_prefetch = ""
     if weights and not is_dit_kind:
         weight_prefetch = r'''# Resolve pinned weights before vLLM opens the device.
-resolved_hf_model="$("$PYBIN" - "$HF_MODEL" __TT_WEIGHT_REVISION_ARG__ "${TT_AUXILIARY_WEIGHTS:-}" __TT_WEIGHT_PATTERNS_ARG__ <<'PY'
+resolved_hf_model="$("$PYBIN" - "$HF_MODEL" __TT_WEIGHT_REVISION_ARG__ "${TT_AUXILIARY_WEIGHTS:-}" __TT_WEIGHT_PATTERNS_ARG__ __TT_AUX_PATTERNS_ARG__ <<'PY'
 import json
 import os
 import re
@@ -912,8 +921,9 @@ def resolve(spec, revision="", patterns=None):
 
 
 target = resolve(sys.argv[1], sys.argv[2], json.loads(sys.argv[4]))
+aux_patterns = json.loads(sys.argv[5])
 for auxiliary in filter(None, (item.strip() for item in sys.argv[3].split(","))):
-    resolve(auxiliary)
+    resolve(auxiliary, patterns=aux_patterns.get(auxiliary.split("@", 1)[0]))
 print(target)
 PY
 )"
@@ -926,9 +936,16 @@ export MODEL_WEIGHTS_DIR="$resolved_hf_model"
             "allow_patterns": manifest.weights.allow_patterns,
             "ignore_patterns": manifest.weights.ignore_patterns,
         }
+        # Each declared auxiliary's patterns, keyed by repo id, so the prefetch fetches the
+        # same file set for it that `pull --with-weights` does.
+        aux_patterns = {
+            r.repo_id: {"allow_patterns": r.allow_patterns, "ignore_patterns": r.ignore_patterns}
+            for r in manifest.auxiliary_weights if r.allow_patterns or r.ignore_patterns
+        }
         weight_prefetch = weight_prefetch.replace(
             "__TT_WEIGHT_REVISION_ARG__", revision_arg
-        ).replace("__TT_WEIGHT_PATTERNS_ARG__", shlex.quote(json.dumps(patterns)))
+        ).replace("__TT_WEIGHT_PATTERNS_ARG__", shlex.quote(json.dumps(patterns))
+        ).replace("__TT_AUX_PATTERNS_ARG__", shlex.quote(json.dumps(aux_patterns)))
     # The TT vLLM backend REQUIRES a supported batch size and a concrete block_size (its default
     # of 256 / None both fail), so always emit them — from the manifest's resources, with the
     # known-good tt_transformers defaults when unset.
@@ -1395,6 +1412,7 @@ def stage_thin_package(
     vllm_version: str = VLLM_VERSION,
     with_vllm: bool = True,
     weights: Optional[WeightsRef] = None,
+    auxiliary_weights: Optional[List[WeightsRef]] = None,
     device_count: int = 1,
     mesh: Optional[Mesh] = None,
     env: Optional[Dict[str, str]] = None,
@@ -1621,6 +1639,7 @@ def stage_thin_package(
             hostname=socket.gethostname(),
         ),
         weights=weights,
+        auxiliary_weights=list(auxiliary_weights or []),
         entrypoint=entrypoint,
         mesh=mesh,
         env=env or {},
