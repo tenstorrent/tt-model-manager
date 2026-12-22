@@ -434,7 +434,7 @@ def card_retired_notes(card: Optional[CardSpec]) -> List[str]:
 #: Columns an LLM card's performance table carries, one row per serving profile.
 PERFORMANCE_COLUMNS = ("profile", "isl", "osl", "concurrency", "n", "ttft", "prefill",
                        "decode", "e2el")
-_LLM_KINDS = ("vllm-plugin", "vllm-fork")
+_LLM_KINDS = ("vllm-plugin", "vllm-fork", "vllm")  # "vllm" is the v6 thin kind
 
 
 def _header_words(row: str) -> List[List[str]]:

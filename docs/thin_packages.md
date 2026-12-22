@@ -270,6 +270,10 @@ license: {id: apache-2.0}
 - A `pipeline_tag` or `summary` in the file must agree with `--pipeline-tag` / `--summary`.
 - `performance` and `limitations` are what a catalog listing requires
   (see [publishing.md](publishing.md)); packaging and an unlisted push do not need them.
+- `package-thin` lints the card as `package --container` does, with warnings only: a missing
+  `performance` or `limitations` (also when there is no `--card` at all), a `vllm` bundle whose
+  performance table lacks one of the template's columns (profile, ISL, OSL, concurrency, N, TTFT,
+  prefill, decode, E2EL), and retired keys (`architecture`, `status`, `out_of_scope_use`, `risks`).
 
 ## Host prerequisites
 A Tenstorrent PCIe **card**, its **firmware and driver**, and **SFPI** (the SFPU programming
