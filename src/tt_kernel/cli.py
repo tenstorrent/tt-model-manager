@@ -1549,8 +1549,79 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _proc_environ(pid: int) -> dict:
+    """The environment ``pid`` was started with, or {} when it cannot be read."""
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace")
+    except OSError:
+        return {}
+    return dict(kv.split("=", 1) for kv in raw.split("\0") if "=" in kv)
+
+
+def _server_chips(env: dict) -> Optional[List[int]]:
+    """The chip ids (``/dev/tenstorrent/<n>``) a bundle server was given, or None if unknown.
+
+    ``TT_VISIBLE_DEVICES`` is the host-level grant; when it is set, run.sh renumbers the chips
+    in ``TT_METAL_VISIBLE_DEVICES`` from 0, so only the grant names the real chips.
+    """
+    raw = env.get("TT_VISIBLE_DEVICES") or env.get("TT_METAL_VISIBLE_DEVICES") or ""
+    return container._parse_device_ids(raw)
+
+
+def _host_tt_smi(install: Path) -> Optional[str]:
+    """The bundle venv's ``tt-smi``, else the one on PATH, else None."""
+    own = install / "venv" / "bin" / "tt-smi"
+    return str(own) if os.access(own, os.X_OK) else shutil.which("tt-smi")
+
+
+def _reset_after_kill(install: Path, chips: Optional[List[int]]) -> None:
+    """Reset the chips a killed bundle server held with the host's ``tt-smi -r``, or say why not.
+
+    A v5.1 container gets the same recovery from a throwaway container (``container.stop``).
+    Here there is no image, so the bundle venv's tt-smi (or PATH's) runs on the host. The scope
+    is the server's own chips when its environment named them, else every chip. Nothing is
+    reset unless ``container.chips_in_use`` proves every chip in scope free: a reset aimed at a
+    chip another server holds would wipe that server's live mesh.
+    """
+    from . import container_cli
+
+    try:
+        scope = chips or container.all_device_ids()
+    except container.DeviceScanUnavailable:
+        scope = []
+    listed = ",".join(map(str, scope))
+    busy = container.chips_in_use(scope) if scope else {0: "the chips could not be listed"}
+    if busy:
+        why = "; ".join(f"chip {c}: {r}" for c, r in sorted(busy.items()))
+        console.note(f"the server did not exit on SIGTERM and was killed, so its chips were left "
+                     f"dirty. They were NOT reset because it could not be ruled out that "
+                     f"something else uses them ({why}). Once nothing else does, run "
+                     f"`tt-smi -r {listed or 'all'}`, or reboot the host", marker="⚠",
+                     style="warning")
+        return
+    exe = _host_tt_smi(install)
+    if exe is None:
+        console.note(f"the server did not exit on SIGTERM and was killed, so chip(s) {listed} "
+                     f"were left dirty; no tt-smi was found in the bundle venv or on PATH to "
+                     f"reset them. Install tt-smi and run `tt-smi -r {listed}` before the next "
+                     f"serve", marker="⚠", style="warning")
+        return
+    with console.step(f"resetting chip(s) {listed}") as st:
+        try:
+            ok = subprocess.run([exe, "-r", listed], capture_output=True, text=True,
+                                timeout=container.RESET_TIMEOUT_S).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        if not ok:
+            st.fail()
+    container_cli._warn_dirty_stop("ran" if ok else "failed")
+
+
 def _stop_self_contained(entry: dict) -> None:
-    """SIGTERM the server ``serve`` recorded for this install, SIGKILL after the grace period."""
+    """SIGTERM the server ``serve`` recorded for this install, SIGKILL after the grace period.
+
+    A kill leaves the chips dirty, so they are then reset (see ``_reset_after_kill``).
+    """
     import signal
     import time
 
@@ -1566,6 +1637,8 @@ def _stop_self_contained(entry: dict) -> None:
         pid_file.unlink(missing_ok=True)
         console.note("nothing running", marker="○")
         return
+    # Read before signalling: the environment is gone once the process is.
+    chips = _server_chips(_proc_environ(pid))
     with console.step(f"stopping {entry.get('repo_id')} (pid {pid})") as st:
         os.kill(pid, signal.SIGTERM)
         deadline = time.monotonic() + container.STOP_TIMEOUT_S
@@ -1574,11 +1647,13 @@ def _stop_self_contained(entry: dict) -> None:
         clean = not _pid_alive(pid)
         if not clean:
             os.kill(pid, signal.SIGKILL)
+            deadline = time.monotonic() + 10  # let the kernel release its device handles
+            while _pid_alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
         st.detail("clean" if clean else "killed")
     pid_file.unlink(missing_ok=True)
     if not clean:
-        console.note("the server did not exit on SIGTERM and was killed; the chips may need a "
-                     "reset before the next serve", marker="⚠", style="warning")
+        _reset_after_kill(install, chips)
     console.milestone(f"stopped {entry.get('repo_id')}")
 
 
@@ -1593,11 +1668,7 @@ def _bundle_server(entry: dict) -> Optional[dict]:
     if str(install) not in " ".join(cmd) or not _pid_alive(pid):
         return None
     ports = [cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a == "--port"]
-    try:
-        env = dict(kv.split("=", 1) for kv in
-                   Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0") if "=" in kv)
-    except OSError:
-        env = {}
+    env = _proc_environ(pid)
     return {"name": f"pid {pid}", "repo": entry.get("repo_id", "?"),
             "profile": env.get("TT_MODEL_PROFILE", "-"), "instance": "",
             "chips": env.get("TT_VISIBLE_DEVICES", env.get("TT_METAL_VISIBLE_DEVICES", "")),
@@ -2853,8 +2924,9 @@ def stop(
     """Stop a running container package or v5/v6 bundle server, SIGTERM first.
 
     A clean SIGTERM lets the server close the mesh on its way out. If the grace period
-    expires and docker has to SIGKILL, the devices are left needing a reset — so the mesh
-    is reset with tt-smi from a throwaway container, and you are told it happened.
+    expires and the server is SIGKILLed, the devices are left needing a reset — so the mesh
+    is reset with tt-smi (from a throwaway container, or for a bundle the host's tt-smi on
+    the server's own chips when nothing else holds them), and you are told what happened.
     """
     from . import container_cli
 
