@@ -1493,12 +1493,12 @@ def _bundle_profile(entry: dict, repo_id: str, *, profile: Optional[str],
     """``serve --profile`` for a v5/v6 bundle: the profile to launch, checked against the bundle.
 
     A bundle without serve profiles has one launch config, so the flag is ignored there, as
-    ``--device-id``/``--name`` always are; say so rather than drop them silently.
+    ``--name`` always is; say so rather than drop them silently.
     """
     mani = _installed_manifest(entry)
     profiled = mani is not None and bool(mani.thin_profiles)
     ignored = [f for f, v in (("--profile", None if profiled else profile),
-                              ("--device-id", device_id), ("--name", name)) if v]
+                              ("--name", name)) if v]
     if ignored:
         one = len(ignored) == 1
         console.note(f"{' and '.join(ignored)} {'applies' if one else 'apply'} only to container "
@@ -1514,7 +1514,7 @@ def _bundle_profile(entry: dict, repo_id: str, *, profile: Optional[str],
 
 def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional[List[str]] = None,
                           profile: Optional[str] = None, detach: bool = False,
-                          foreground: bool = False) -> None:
+                          foreground: bool = False, device_id: Optional[str] = None) -> None:
     """Serve a v5 self-contained bundle by running its own ``run.sh`` in its own venv.
 
     ``run.sh`` wires the engine env (LD_PRELOAD of _ttnncpp.so, TT_METAL_HOME, EXTRA_MODELS_DIR,
@@ -1522,13 +1522,21 @@ def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional
     ``profile`` picks one of a v6 bundle's serve profiles (run.sh reads ``TT_MODEL_PROFILE``).
     The server runs in its own session with its output in ``SERVE_LOG_FILE``; serve watches the
     boot until ready, unless ``detach`` (return at once) or ``foreground`` (attach, as run.sh).
+    ``device_id`` pins its chips; otherwise free ones are picked (see ``_bundle_chips``).
     """
     run_script = entry.get("run_script")
     if not run_script or not Path(run_script).is_file():
         raise _err(f"Self-contained bundle for {entry.get('repo_id')} is missing its run.sh "
                    f"({run_script}). Re-run `tt-model pull {entry.get('repo_id')}`.")
     argv = ["bash", str(run_script), *(extra_args or [])]
-    env = {**os.environ, **({"TT_MODEL_PROFILE": profile} if profile else {})}
+    if not print_only:
+        running = _bundle_server(entry)
+        if running:
+            repo = entry.get("repo_id")
+            raise _err(f"{repo} is already being served ({running['name']}). "
+                       f"Stop it first:  tt-model stop {repo}")
+    env = {**os.environ, **({"TT_MODEL_PROFILE": profile} if profile else {}),
+           **_bundle_chips(entry, profile=profile, device_id=device_id, print_only=print_only)}
     typer.secho(f"[vLLM self-contained: {entry.get('repo_id')}"
                 f"{f' (profile {profile})' if profile else ''} via {run_script}]",
                 fg=typer.colors.CYAN)
@@ -1537,11 +1545,6 @@ def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional
         # resolved command + env instead of the bare `bash run.sh` line.
         subprocess.run(argv, env={**env, "TT_MODEL_PRINT": "1"})
         return
-    running = _bundle_server(entry)
-    if running:
-        repo = entry.get("repo_id")
-        raise _err(f"{repo} is already being served ({running['name']}). "
-                   f"Stop it first:  tt-model stop {repo}")
     # run.sh execs the server, so the PID bash writes here is the server's own.
     pid_file = _install_root(entry) / SERVE_PID_FILE
     argv = ["bash", "-c", 'echo $$ > "$0" && exec "$@"', str(pid_file), *argv]
@@ -1557,6 +1560,58 @@ def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional
         raise typer.Exit(code=130)
     finally:
         pid_file.unlink(missing_ok=True)
+
+
+def _bundle_chips(entry: dict, *, profile: Optional[str], device_id: Optional[str],
+                  print_only: bool) -> dict:
+    """The env that places a bundle server on its chips: ``--device-id``, else free ones.
+
+    The fence is ``TT_VISIBLE_DEVICES``, which run.sh narrows to the chips it needs (and the
+    device driver honours); ``container.CLAIM_ENV`` lets the next serve see them as taken. A
+    caller that set the chips in its own env (an operator, a scheduler) is left alone.
+    """
+    from . import container_cli
+
+    repo = entry.get("repo_id")
+    mani = _installed_manifest(entry)
+    name = None
+    count = None
+    if mani is not None:
+        name = profile or os.environ.get("TT_MODEL_PROFILE") or mani.default_thin_profile()
+        try:
+            count = (mani.with_thin_profile(name) if name else mani).device_count
+        except ValueError:  # an unknown TT_MODEL_PROFILE: run.sh refuses it with the list
+            count = mani.device_count
+        count = max(count or 1, 1)
+    ids = None
+    if device_id is not None:
+        try:
+            ids = container_cli.parse_device_id(
+                device_id, chip_count=count or len(device_id.split(",")),
+                profile_name=name or "default")
+        except container_cli.ContainerCliError as e:
+            raise _err(str(e))
+    elif os.environ.get("TT_VISIBLE_DEVICES") or os.environ.get("TT_METAL_VISIBLE_DEVICES") \
+            or count is None:
+        return {}
+    try:
+        if ids is None:
+            ids = container.pick_free_devices(count, docker_optional=True)
+        elif not print_only:
+            container.ensure_devices_free(ids, docker_optional=True)
+    except container.DeviceScanUnavailable:
+        if ids is None:
+            return {}  # no card to place on: the server reports that itself
+    except container.ContainerError as e:
+        if print_only:
+            return {}
+        raise _err(f"{repo}: {e}")
+    hugepages = container.free_hugepages_1g()
+    if not print_only and hugepages is not None and hugepages < len(ids):
+        raise _err(f"{repo} needs {len(ids)} free 1G hugepage(s), one per chip, but only "
+                   f"{hugepages} are free. Stop another model server first (`tt-model ps`).")
+    chips = ",".join(map(str, ids))
+    return {"TT_VISIBLE_DEVICES": chips, container.CLAIM_ENV: chips}
 
 
 def _last_port(argv: List[str]) -> str:
@@ -1593,7 +1648,8 @@ def _start_detached(entry: dict, argv: List[str], env: dict, extra_args: List[st
         tail = log_file.read_text(errors="replace").splitlines()[-20:]
         raise _err("\n".join([f"{repo} exited at once (exit code {proc.returncode}):", *tail,
                                f"Full log: {log_file}"]))
-    console.milestone(f"started {repo} in the background (pid {proc.pid})")
+    chips = f", chips {env[container.CLAIM_ENV]}" if container.CLAIM_ENV in env else ""
+    console.milestone(f"started {repo} in the background (pid {proc.pid}{chips})")
     port = _last_port(extra_args)
     if port:
         console.note(f"endpoint (once ready):  http://127.0.0.1:{port}", marker="→", wrap=False)
@@ -1659,7 +1715,8 @@ def _serve_and_watch(entry: dict, argv: List[str], env: dict, extra_args: List[s
         with console.checklist() as view:
             view.begin(f"starting {repo}")
             proc = _spawn_logged(entry, argv, env)
-            view.done("server started", f"pid {proc.pid}")
+            view.done("server started", f"pid {proc.pid}" + (
+                f" · chips {env[container.CLAIM_ENV]}" if container.CLAIM_ENV in env else ""))
             view.begin("waiting for the engine", placeholder=True)
             result = _wait_ready_log(install / SERVE_LOG_FILE, proc, probe, timeout_s,
                                      container_cli._feed(tracker, view))
@@ -1887,9 +1944,9 @@ def serve(
         None, "--name", help="For a container package: an instance name, so the same package and profile can run more than once (each needs its own chips and port). `stop`, `logs` and `check` take the same --name."
     ),
     device_id: Optional[str] = typer.Option(
-        None, "--device-id", help="For a container package: pin specific chip indices "
-        "(comma-separated, e.g. '0,1') instead of auto-picking free ones. The count must "
-        "match what the profile needs."
+        None, "--device-id", help="Pin specific chip indices (comma-separated, e.g. '0,1') "
+        "instead of auto-picking free ones. The count must match what the profile needs. A "
+        "v5/v6 bundle is fenced to its chips with TT_VISIBLE_DEVICES."
     ),
     refresh: bool = typer.Option(
         False, "--refresh", help="Before serving an already-installed package, re-pull it if "
@@ -2023,7 +2080,7 @@ def serve(
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
                               profile=_bundle_profile(entry, repo_id, profile=profile,
                                                       device_id=device_id, name=name),
-                              detach=detach, foreground=foreground)
+                              detach=detach, foreground=foreground, device_id=device_id)
         return
 
     if local_only:
@@ -2052,7 +2109,7 @@ def serve(
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
                               profile=_bundle_profile(entry, repo_id, profile=profile,
                                                       device_id=device_id, name=name),
-                              detach=detach, foreground=foreground)
+                              detach=detach, foreground=foreground, device_id=device_id)
 
 
 # ---------------------------------------------------------------------------- check

@@ -489,8 +489,14 @@ def _claimed_from_container(info: dict, all_ids: Sequence[int], *,
     return ids
 
 
+#: Set by ``serve`` on a v5/v6 bundle server it places: the chips it was given, claimed from
+#: launch rather than only once the server opens them.
+CLAIM_ENV = "TT_MODEL_DEVICE_IDS"
+
+
 def _host_claimed_devices(proc_root: Path = Path("/proc")) -> Set[int]:
-    """Chip ids a host process holds open (a ``/proc/<pid>/fd`` link to ``/dev/tenstorrent/N``).
+    """Chip ids a host process holds open (a ``/proc/<pid>/fd`` link to ``/dev/tenstorrent/N``)
+    or was placed on by ``serve`` (``CLAIM_ENV`` in its environment).
 
     Covers what docker cannot see, chiefly a v5/v6 bundle server, which is a plain host
     process. Best-effort: an unreadable or vanished process is skipped, never an error.
@@ -500,7 +506,14 @@ def _host_claimed_devices(proc_root: Path = Path("/proc")) -> Set[int]:
         pids = [p for p in proc_root.iterdir() if p.name.isdigit()]
     except OSError:
         return ids
+    marker = f"{CLAIM_ENV}=".encode()
     for pid in pids:
+        try:
+            for kv in (pid / "environ").read_bytes().split(b"\0"):
+                if kv.startswith(marker):
+                    ids |= set(_parse_device_ids(kv[len(marker):].decode(errors="replace")) or ())
+        except OSError:
+            pass
         try:
             fds = list((pid / "fd").iterdir())
         except OSError:
@@ -515,10 +528,13 @@ def _host_claimed_devices(proc_root: Path = Path("/proc")) -> Set[int]:
     return ids
 
 
-def _claimed_devices(all_ids: Sequence[int]) -> Optional[Set[int]]:
+def _claimed_devices(all_ids: Sequence[int], *, docker_optional: bool = False) -> Optional[Set[int]]:
     """Chip ids already claimed by ANY running container or host process, or None on a scan
-    failure (see ``_container_claimed_devices``)."""
+    failure (see ``_container_claimed_devices``). ``docker_optional`` (a v5/v6 bundle, which
+    needs no docker) counts an unreachable docker as no containers."""
     claimed = _container_claimed_devices(all_ids)
+    if claimed is None and docker_optional:
+        claimed = set()
     return None if claimed is None else claimed | _host_claimed_devices()
 
 
@@ -625,7 +641,7 @@ def free_hugepages_1g(sys_root: Path = Path("/sys/kernel/mm/hugepages/hugepages-
 
 
 def pick_free_devices(count: int, *, dev_root: Optional[Path] = None,
-                      sys_root: Optional[Path] = None) -> List[int]:
+                      sys_root: Optional[Path] = None, docker_optional: bool = False) -> List[int]:
     """``count`` chip indices not already claimed by any running container, chosen by
     ``_choose_chips``: whole boards for a multi-chip mesh, else the lowest free ids.
 
@@ -646,7 +662,7 @@ def pick_free_devices(count: int, *, dev_root: Optional[Path] = None,
     container-name uniqueness.
     """
     all_ids = all_device_ids(dev_root or Path(TT_DEVICE))
-    claimed = _claimed_devices(all_ids)
+    claimed = _claimed_devices(all_ids, docker_optional=docker_optional)
     if claimed is None:
         raise DeviceScanUnavailable(
             "could not determine which tt devices are already in use (docker ps/inspect "
@@ -670,7 +686,7 @@ def pick_free_devices(count: int, *, dev_root: Optional[Path] = None,
 
 
 def ensure_devices_free(device_ids: Sequence[int], *,
-                        dev_root: Optional[Path] = None) -> None:
+                        dev_root: Optional[Path] = None, docker_optional: bool = False) -> None:
     """Refuse an explicit ``--device-id`` pin naming a chip this host doesn't have or one
     already in use.
 
@@ -685,7 +701,7 @@ def ensure_devices_free(device_ids: Sequence[int], *,
             f"--device-id names chip(s) {', '.join(map(str, unknown))}, which this host does "
             f"not have (it has {', '.join(map(str, inventory)) or 'none'})"
         )
-    claimed = _claimed_devices(inventory)
+    claimed = _claimed_devices(inventory, docker_optional=docker_optional)
     if claimed is None:
         raise DeviceScanUnavailable(
             "could not determine which tt devices are already in use (docker ps/inspect "
@@ -693,7 +709,8 @@ def ensure_devices_free(device_ids: Sequence[int], *,
         )
     busy = sorted(set(device_ids) & claimed)
     if busy:
-        raise ContainerError(f"chip(s) {', '.join(map(str, busy))} already in use by another container")
+        raise ContainerError(f"chip(s) {', '.join(map(str, busy))} already in use by another "
+                             "container or model server")
 
 
 def _require_container(m: Manifest):

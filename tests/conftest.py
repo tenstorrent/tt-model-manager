@@ -66,7 +66,7 @@ def _no_real_device_scan(monkeypatch):
     exercises the picker itself re-patches this within its own body.
     """
     monkeypatch.setattr(container, "pick_free_devices",
-                        lambda count, dev_root=None: list(range(count)))
+                        lambda count, dev_root=None, **kw: list(range(count)))
 
 
 @pytest.fixture(autouse=True)
@@ -79,6 +79,12 @@ def _no_real_proc_scan(monkeypatch):
     real = container._host_claimed_devices
     monkeypatch.setattr(container, "_host_claimed_devices",
                         lambda proc_root=None: real(proc_root) if proc_root else set())
+
+
+@pytest.fixture(autouse=True)
+def _no_real_hugepages(monkeypatch):
+    """Read no host hugepage pool: a box whose chips are busy would refuse every bundle serve."""
+    monkeypatch.setattr(container, "free_hugepages_1g", lambda *a, **kw: None)
 
 
 #: The real label listing, for the tests that exercise it against a faked ``_run``.

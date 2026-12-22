@@ -151,6 +151,24 @@ output, until it exits or Ctrl-C stops it, for a process supervisor that expects
 running. Each serve starts a new log, and `stop` keeps it, so `tt-model logs` still shows why the
 last run ended. A second `serve` of the same install is refused while one is running.
 
+## Chip placement
+
+`tt-model serve` places a v6 bundle server on chips no other model server holds, as it does a
+container package. It counts the chips the bundle (or the chosen serve profile) needs, picks free
+ones (whole boards for a multi-chip mesh), and starts `run.sh` with `TT_VISIBLE_DEVICES` set to
+them. `run.sh` already honours that variable as a grant: the device driver opens only those chips,
+and `run.sh` points `TT_METAL_VISIBLE_DEVICES` at the first N of them. `--device-id 2,3` pins the
+chips instead; the count must match, and a chip in use is refused.
+
+A chip counts as taken when a container holds it, when a process has it open, or when `serve`
+placed a bundle server on it (from the moment it starts, before the server opens the device; the
+server carries `TT_MODEL_DEVICE_IDS`). So a container and a bundle on the same host never get the
+same chips. `serve` also refuses when fewer free 1 GiB hugepages remain than chips it needs. A
+bundle needs no docker: when docker cannot be asked, only host processes are checked.
+
+If `TT_VISIBLE_DEVICES` or `TT_METAL_VISIBLE_DEVICES` is already set in the environment (by an
+operator or a scheduler), `serve` leaves the choice to it and does not pick.
+
 ## Serve profiles
 One install can serve more than one hardware shape, for example a 2-chip Blackhole setup and a
 single P150. Declare each shape as a **serve profile** with `package-thin --profiles <file>`, and

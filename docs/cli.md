@@ -20,6 +20,7 @@ tt-model serve you/mymodel --extra vllm-arg        # anything serve does not own
 tt-model serve you/mymodel --profile p150         # a container package or v6 bundle: launch a named serve profile
 tt-model serve you/mymodel --detach               # start in the background and return; follow it with `logs -f`
 tt-model serve you/mymodel --foreground           # v5/v6 bundle: stay attached with the raw output (for a supervisor)
+tt-model serve you/mymodel --device-id 2,3         # pin the chips instead of auto-picking free ones
 tt-model serve you/mymodel --name b --detach       # container packages: a second, named instance (own chips + port)
 
 tt-model check "hello"                              # send the running model a request that suits it
@@ -49,10 +50,10 @@ own options and can appear before or after the bundle id. Anything else after th
 same for every package format. `--profile` picks a serve profile of a v5.1 container package or of a
 v6 bundle that declares profiles (`serve` checks the name, and the bundle's `run.sh` applies the
 profile's chips, mesh, env and args; see
-[thin_packages.md](thin_packages.md#serve-profiles)). `--device-id` and `--name` act only on a
+[thin_packages.md](thin_packages.md#serve-profiles)). `--device-id` pins the chips of either format
+(see [thin_packages.md](thin_packages.md#chip-placement) for a v6 bundle). `--name` acts only on a
 v5.1 container package. A v5/v6 bundle without profiles has one launch config, so `serve` ignores
-`--profile` there, as it ignores `--device-id` and `--name` on any v5/v6 bundle, and prints a note
-saying so.
+`--profile` there, as it ignores `--name` on any v5/v6 bundle, and prints a note saying so.
 
 To serve several packages at once, see [multi_model.md](multi_model.md).
 
