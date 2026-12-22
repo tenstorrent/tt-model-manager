@@ -745,6 +745,7 @@ def test_package_thin_summary_flag_staging_guards_and_atomic_preservation(tmp_pa
     uploaded_readme_summary = []
     tagged = []
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
     monkeypatch.setattr(hub, "push_folder", lambda repo_id, folder, **kw:
                         uploaded_readme_summary.append(hub.summary_of_readme(Path(folder) / "README.md")))
     monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: "existing remote blurb")

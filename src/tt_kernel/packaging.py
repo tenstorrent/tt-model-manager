@@ -1407,6 +1407,7 @@ def stage_thin_package(
     python_version: str = "3.12",
     tt_metal_version: str = "unknown",
     pipeline_tag: Optional[str] = None,
+    card: Optional[CardSpec] = None,
 ) -> Manifest:
     """Materialize a v6 "thin" bundle (issue #29) and return its manifest.
 
@@ -1436,9 +1437,12 @@ def stage_thin_package(
     author-supplied version of one of them wins, a missing one is appended.
 
     ``pipeline_tag`` (the Hub task) is recorded in ``deps.card``; omitted, it is the kind's default.
+    ``card`` adds the authored model-card sections; without a ``readme`` they are also rendered
+    into the staged README.md, as a container package's card is.
     """
     if kind not in THIN_KINDS:
         raise ValueError(f'kind={kind!r} is not supported; use one of {THIN_KINDS}.')
+    pipeline_tag = pipeline_tag or (card.pipeline_tag if card else None)
     task = check_pipeline_tag(pipeline_tag) if pipeline_tag else thin_default_pipeline_tag(kind)
     if kind == "vllm":
         if vllm_metadata is None:
@@ -1607,7 +1611,8 @@ def stage_thin_package(
         verify=list(verify or []),
         kind=kind,
         app=app,
-        card=CardSpec(pipeline_tag=task) if task else None,
+        card=(CardSpec.model_validate({**card.model_dump(), "pipeline_tag": task}) if card
+              else CardSpec(pipeline_tag=task) if task else None),
     )
     manifest = Manifest(
         schema_version="6",
@@ -1639,6 +1644,10 @@ def stage_thin_package(
         # they never need to be executable — least privilege (Cycode SAST: permissive file assignment).
         (staged / s).chmod(0o600)
 
+    if card is not None and readme is None:
+        from .build import render_thin_model_card
+
+        (staged / "README.md").write_text(render_thin_model_card(manifest))
     (staged / "tt_kernel_manifest.json").write_text(manifest.to_json())
     return manifest
 

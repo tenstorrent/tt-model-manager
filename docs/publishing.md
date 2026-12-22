@@ -62,6 +62,16 @@ Three rules make this predictable and safe:
   the listing should go rather than the sections be added, `tt-model unpublish` settles it in one
   command instead of a rebuild.
 
+  A **v6 thin bundle** is held to the same bar, with its sections written in a
+  `package-thin --card <file>` (see [thin_packages.md](thin_packages.md#the-model-card---card)).
+  `tt-model publish`, `push --publish` and `package-thin --publish` refuse a thin card without them,
+  and so do `push` and `package-thin` to a repo that is already listed when the listing would
+  survive the upload (no staged README, or one that carries the catalog tag itself; a staged
+  README without it replaces the listed card). A thin card that records only the task
+  (`pipeline_tag`), which is what every thin bundle packaged before `--card` carries, has neither
+  section and is refused like any other incomplete card, `tt-model publish` included. Only a thin
+  manifest with no card at all is exempt from `tt-model publish`, as above.
+
   The check fails closed: if the published manifest cannot be read, nothing is listed and nothing
   is made public. That includes a manifest that will not *parse* — most likely one pushed by a
   newer tt-model, which says so and asks you to upgrade rather than blaming the network.

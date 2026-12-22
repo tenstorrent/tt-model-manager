@@ -1231,6 +1231,26 @@ def _license_name_slug(name: Optional[str]) -> Optional[str]:
     return slug or None
 
 
+def _flat_text(value: Optional[str]) -> Optional[str]:
+    return " ".join(value.split()) if isinstance(value, str) else value
+
+
+def _card_license_frontmatter(card) -> Dict[str, object]:
+    """The Hub's ``license`` / ``license_name`` / ``license_link`` keys for a card."""
+    if not (card and card.license):
+        return {}
+    data: Dict[str, object] = {"license": _flat_text(card.license.id)}
+    # Only beside `other`, which is the case the Hub documents these two keys for.
+    # Beside a standard id their acceptance is unverified, and the Hub would decide
+    # at commit time — after the build.
+    if data["license"] == "other":
+        if card.license.name:
+            data["license_name"] = _license_name_slug(_flat_text(card.license.name))
+        if card.license.link:
+            data["license_link"] = _flat_text(card.license.link)
+    return data
+
+
 def _card_frontmatter(m: ContainerManifest) -> List[str]:
     """The card's YAML frontmatter: the tags, plus the standard HF metadata keys.
 
@@ -1251,16 +1271,7 @@ def _card_frontmatter(m: ContainerManifest) -> List[str]:
 
     card = m.card
     data: Dict[str, object] = {"tags": sorted(_card_tags(m))}
-    if card and card.license:
-        data["license"] = _flat(card.license.id)
-        # Only beside `other`, which is the case the Hub documents these two keys for.
-        # Beside a standard id their acceptance is unverified, and the Hub would decide
-        # at commit time — after the build.
-        if _flat(card.license.id) == "other":
-            if card.license.name:
-                data["license_name"] = _license_name_slug(_flat(card.license.name))
-            if card.license.link:
-                data["license_link"] = _flat(card.license.link)
+    data.update(_card_license_frontmatter(card))
     # Left unset, the Hub shows no task on the repo, so it never appears in the task
     # filter a consumer browses by. The launcher knows its own default (text generation
     # for a vLLM server, nothing for a dit server); the author can always override.
@@ -1713,6 +1724,51 @@ def render_model_card(m: ContainerManifest, built: Dict[str, object]) -> str:
         "",
     ]
     return "\n".join(lines) + "\n"
+
+
+def render_thin_model_card(m) -> str:
+    """The README.md ``package-thin --card`` stages for a v6 thin bundle.
+
+    The author-written sections of :func:`render_model_card`, in the same order and with
+    the same required-section placeholders; the container-only parts (image, provenance
+    table) have no thin equivalent. Tags are added at push time by ``hub.tag_repo``.
+    """
+    import yaml
+
+    card = m.card
+    data: Dict[str, object] = _card_license_frontmatter(card)
+    if card and card.pipeline_tag:
+        data["pipeline_tag"] = _flat_text(card.pipeline_tag)
+    base = (card.base_model if card else None) or ([m.weights.repo_id] if m.weights else [])
+    if base:
+        data["base_model"] = [_flat_text(b) for b in base]
+    if card and card.summary:
+        data[TT_MODEL_SUMMARY_KEY] = _flat_text(card.summary)
+    lines = (["---", yaml.safe_dump(data, sort_keys=False, default_flow_style=False).rstrip(),
+              "---", ""] if data else []) + [f"# {m.name}", ""]
+    if card and (card.attribution or "").strip():
+        lines += ["\n".join(f"> {l}".rstrip() for l in card.attribution.strip().splitlines()),
+                  ""]
+    if card and (card.description or "").strip():
+        lines += [card.description.strip(), ""]
+    lines += [
+        f"Packaged and published with [tt-model-manager]({TT_MODEL_MANAGER_URL}) "
+        f"{m.producer.tt_kernel_version} (manifest schema {m.schema_version}).",
+        "",
+    ]
+    lines += _card_section("Intended use", card.intended_use if card else None)
+    lines += _card_section("Prerequisites", card.prerequisites if card else None)
+    lines += _card_section("Quickstart", card.quickstart if card else None)
+    lines += _card_section("Usage", card.usage if card else None)
+    lines += _card_required_section(
+        "Expected performance", card.performance if card else None,
+        "Not provided by the package author.")
+    lines += _card_required_section(
+        "Limitations", card.limitations if card else None,
+        "Not provided by the package author.")
+    lines += _card_section("Licensing", card.licensing if card else None)
+    lines += _card_section("Related packages", card.related if card else None)
+    return "\n".join(lines).rstrip("\n") + "\n"
 
 
 def finalize(staged: Staged, *, echo: Optional[Callable[[str], None]] = None) -> Path:

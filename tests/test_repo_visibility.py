@@ -83,6 +83,7 @@ def test_package_thin_routes_creation_through_ensure_repo_private_by_default(mon
     # old unconditional create_repo + set_visibility that flipped an existing repo on every push.
     seen = {}
     monkeypatch.setattr(cli, "_ensure_repo", lambda repo_id, private: seen.update(repo=repo_id, private=private))
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
     monkeypatch.setattr(hub, "push_folder", lambda *a, **k: None)
     monkeypatch.setattr(hub, "tag_repo", lambda *a, **k: None)
     # If the old path were still live it would call these directly — make that a hard failure.
@@ -104,8 +105,11 @@ def test_package_thin_publish_implies_public(monkeypatch, tmp_path):
                         lambda repo_id, private: seen.update(ensure_private=private))
     monkeypatch.setattr(hub, "push_folder", lambda *a, **k: None)
     monkeypatch.setattr(hub, "tag_repo", lambda repo_id, tags, **_k: seen.update(tags=list(tags)))
+    monkeypatch.setattr(hub, "read_summary_if_exists", lambda r: None)
 
-    res = runner.invoke(cli.app, _thin_argv(tmp_path, "--publish"))
+    card = tmp_path / "card.yaml"
+    card.write_text("performance: 20 t/s/u\nlimitations: none known\n")
+    res = runner.invoke(cli.app, _thin_argv(tmp_path, "--publish", "--card", str(card)))
     assert res.exit_code == 0, res.output
     assert seen["ensure_private"] is False  # --publish implied --public
     assert TT_MODEL_CATALOG_TAG in seen["tags"]  # and listed it (catalog tag written)

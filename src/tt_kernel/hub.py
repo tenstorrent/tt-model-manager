@@ -360,6 +360,16 @@ def embed_summary_in_readme(path: Path, summary: str) -> None:
     path.write_bytes(updated.encode("utf-8"))
 
 
+def tags_of_readme(path: Path) -> set[str]:
+    """The ``tags`` in a local README.md's YAML frontmatter."""
+    try:
+        raw = path.read_bytes().decode("utf-8")
+    except OSError:
+        return set()
+    meta, *_ = _split_frontmatter(raw)
+    return _existing_tags(meta)
+
+
 def pipeline_tag_of_readme(path: Path) -> Optional[str]:
     """Read ``pipeline_tag`` from a local README.md's YAML frontmatter, or None."""
     try:
