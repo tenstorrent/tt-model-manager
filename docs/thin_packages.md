@@ -244,6 +244,78 @@ tt-model package-thin me/moss-image --kind tt-dit-server --app moss_image_app:ap
 - A bundle published before this field existed has no `deps.card`; readers treat that as
   "unknown", never as "no task".
 
+## Several models on the same chips: `--kind cohost`
+
+A chip can be opened by one process at a time, so models that share chips share a process: the
+[tt-cohost](https://github.com/jashansinghTT/tt-cohost) runtime, which v5.1 containers already
+serve as `kind: cohost` ([cohost.md](cohost.md)). A thin cohost bundle is the same group without
+a base image. Its one venv holds every member's code, ttnn, the empty-target vLLM and the plugin,
+and tt-cohost is installed from a pinned commit.
+
+```yaml
+# members.yaml
+- name: gptoss
+  kind: vllm
+  model: openai/gpt-oss-20b
+  revision: 6cee5e81ee83917806bbde320786a8fb61efebee
+  arch_name: GptOssForCausalLM
+  main_class: gpt_oss_tt.generator_vllm:GptOssForCausalLM
+  port_offset: 0
+  args: [--max-num-seqs, "32"]
+  env: {GPT_OSS_20B_FUSED_B1: "0"}
+- name: llama8b
+  kind: vllm
+  model: meta-llama/Llama-3.1-8B-Instruct
+  arch_name: LlamaForCausalLM
+  main_class: llama_tt.generator_vllm:LlamaForCausalLM
+  port_offset: 1
+  kv_tokens: 65536
+  preload: cohost_fit.fit:tt_transformers
+```
+
+```bash
+tt-model package-thin me/cohost-llm --kind cohost --members members.yaml --cohost-ref main \
+  --model-py model.py --extra-code ./code --plugin-wheel vllm_tt_plugin-*.whl \
+  --device-count 4 --mesh P150x4 --mesh-fabric FABRIC_1D_RING --profiles profiles.yaml
+```
+
+A member has the container schema's keys (`name`, `kind` `vllm` or `app`, `model`, `port_offset`,
+`args`, `env`, `kv_tokens`, `app`, `preload`; the same rules apply) plus three that a thin bundle
+needs:
+
+| key | effect |
+|---|---|
+| `arch_name`, `main_class` | required for a `vllm` member: written to `vllm_models/<name>/vllm_metadata.json`, the registration the plugin reads |
+| `revision` | a `vllm` member's pinned weights: run.sh prefetches it and passes `--revision`/`--tokenizer-revision` |
+
+What `package-thin` does with them:
+
+- **tt-cohost**: `--cohost-ref` (a branch, tag or sha) is resolved to a full sha and pinned as
+  `tt-cohost[vllm] @ git+<--cohost-repo>@<sha>` in `requirements.txt`, so `install.sh` needs `git`.
+  The runtime has no dependencies of its own. `install.sh` ends with `import tt_cohost.launch`. A
+  `--requirements` file that already names tt-cohost is refused: the sha in `deps.cohost` is the
+  one source of its version.
+- **Code**: every member's code ships the usual way (`--extra-code`, `--ops-wheel`, `--model-py`)
+  and shares one PYTHONPATH. The members run on one ttnn, vLLM and plugin, as in a container group.
+- **Weights**: the first `vllm` member's `model` is the bundle's `weights` and the rest are
+  `auxiliary_weights`. `--weights` is refused. `run.sh` resolves every member's weights before
+  launching (a v6 `pull --with-weights` still fetches only the first).
+- **vLLM**: installed when any member is a `vllm` member. An app-only group installs none and
+  states no default task.
+- vLLM serving flags (`--max-num-seqs`, `--tool-parser`, `--extra-arg`, ...) are per member and go
+  in the member's `args`. `package-thin` refuses them at the bundle level. A profile's
+  `extra_args` is refused for the same reason.
+
+`run.sh` takes the caller's `--port` (which `tt-model serve` always passes) as the group's base
+port. Each member serves on base + `port_offset`, and the status endpoint is on the port after the
+highest member port. `run.sh` writes the group config to `TT_COHOST_CONFIG`: the mesh from
+`MESH_DEVICE`, and `tt_config` from `--mesh-fabric`, `--trace-region-bytes` and
+`--tt-config-json` (per profile when there are profiles). It then resolves every member's
+weights and runs `python -m tt_cohost.launch`. If `TT_COHOST_CONFIG` is already set, `run.sh`
+uses it unchanged. The group is up when the log says `cohost: all members ready`. `HF_MODEL` is
+not exported: it is process-wide, and a member that needs it sets it in its own `env`.
+`tt-model serve <id> --print` shows the rendered config.
+
 ## Host prerequisites
 A Tenstorrent PCIe **card**, its **firmware and driver**, and **SFPI** (the SFPU programming
 interface compiler). SFPI is a separate, externally managed host dependency, provisioned by

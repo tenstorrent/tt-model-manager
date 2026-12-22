@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -43,6 +44,7 @@ from .manifest import (
     check_thin_profiles,
     Capabilities,
     CardSpec,
+    Cohost,
     CompatibilityReport,
     Manifest,
     Mesh,
@@ -472,6 +474,33 @@ def _classify_wheels(wheels_dir: Path) -> dict:
     return found
 
 
+def _cohost_spec(members_file: Optional[str], ref: Optional[str], repo: str) -> Cohost:
+    """``package-thin --kind cohost``: the members file read and checked, tt-cohost pinned to a sha."""
+    import yaml
+
+    from .build import BuildError, resolve_git_ref
+
+    if not members_file or not ref:
+        raise _err("--kind cohost needs --members (the group's members) and --cohost-ref "
+                   "(the tt-cohost commit to pin).")
+    p = Path(members_file).expanduser()
+    if not p.is_file():
+        raise _err(f"--members {members_file!r} is not a file.")
+    try:
+        members = packaging.check_cohost_members(yaml.safe_load(p.read_text()))
+    except yaml.YAMLError as exc:
+        raise _err(f"--members {members_file}: not valid YAML: {exc}")
+    except ValueError as exc:
+        raise _err(f"--members {members_file}: {exc}")
+    try:
+        sha = resolve_git_ref(repo, ref)
+    except BuildError as exc:
+        raise _err(f"--cohost-ref: {exc}")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise _err(f"--cohost-ref {ref!r}: use a branch, a tag or a full 40-character commit sha.")
+    return Cohost(repo=repo, sha=sha, members=members)
+
+
 def _load_thin_profiles(path: str) -> List[ThinProfile]:
     """Read ``package-thin --profiles``: a YAML (or JSON) list of serve profiles.
 
@@ -786,12 +815,22 @@ def package_thin(
     model_py: str = typer.Option(..., "--model-py", help="Path to the model.py / run.py runner."),
     kind: str = typer.Option(
         "vllm", "--kind", help='Serving front end run.sh launches: "vllm" (default; needs '
-        '--metadata or --arch-name/--main-class) or "tt-dit-server" (no tokens/KV-cache/'
+        '--metadata or --arch-name/--main-class), "tt-dit-server" (no tokens/KV-cache/'
         "continuous batching — needs --app instead, serves it directly with uvicorn; matches "
-        "the same-named v5.1 CONTAINER kind)."),
+        'the same-named v5.1 CONTAINER kind) or "cohost" (several models on the same chips '
+        "through tt-cohost — needs --members and --cohost-ref)."),
     asgi_app: Optional[str] = typer.Option(
         None, "--app", help='"module:attribute" ASGI target run.sh serves with uvicorn. '
         'Required for --kind tt-dit-server; not used by --kind vllm.'),
+    members_file: Optional[str] = typer.Option(
+        None, "--members", help="--kind cohost: YAML list of the group's members (name, kind "
+        "vllm|app, model, port_offset, args, env, kv_tokens, app, preload; a vllm member also "
+        "arch_name, main_class and optionally revision). See docs/thin_packages.md."),
+    cohost_ref: Optional[str] = typer.Option(
+        None, "--cohost-ref", help="--kind cohost: the tt-cohost branch, tag or commit to pin; "
+        "resolved to a full sha at package time."),
+    cohost_repo: str = typer.Option(
+        packaging.COHOST_REPO, "--cohost-repo", help="--kind cohost: the tt-cohost git repo."),
     requirements: Optional[str] = typer.Option(
         None, "--requirements", help="requirements.txt of pip pins (stock ttnn and the model's deps). "
         "Omitted => a template that pins stock ttnn."),
@@ -913,7 +952,25 @@ def package_thin(
     if kind not in THIN_KINDS:
         raise _err(f"--kind {kind!r} is not supported; use one of {THIN_KINDS}.")
     vmeta: Optional[dict] = None
-    if kind == "vllm":
+    cohost_spec: Optional[Cohost] = None
+    if kind != "cohost" and (members_file or cohost_ref):
+        raise _err("--members and --cohost-ref are only used by --kind cohost.")
+    if kind == "cohost":
+        cohost_spec = _cohost_spec(members_file, cohost_ref, cohost_repo)
+        given = [flag for flag, value in (
+            ("--app", asgi_app), ("--metadata", metadata), ("--arch-name", arch_name),
+            ("--main-class", main_class), ("--weights", weights), ("--extra-arg", extra_arg),
+            ("--max-num-seqs", max_num_seqs), ("--block-size", block_size),
+            ("--max-model-len", max_model_len), ("--tool-parser", tool_parser),
+            ("--reasoning-parser", reasoning_parser)) if value]
+        if given:
+            raise _err(f"--kind cohost takes {', '.join(given)} per member: put them in the "
+                       "member's entry in --members (vLLM flags in its args).")
+        has_vllm = any(m["kind"] == "vllm" for m in cohost_spec.members)
+        if has_vllm and not with_vllm:
+            raise _err("--no-vllm: this group has vllm members, which need the vLLM install.")
+        with_vllm = has_vllm
+    elif kind == "vllm":
         if asgi_app:
             raise _err("--app is only used by non-vllm kinds; --kind vllm does not take one.")
         if metadata:
@@ -1040,6 +1097,7 @@ def package_thin(
         serve_profiles=serve_profiles, default_profile=default_profile,
         resources=resources, capabilities=capabilities, readme=readme_path,
         provenance=provenance_path, python_version=python_version, pipeline_tag=task,
+        cohost=cohost_spec,
         tt_metal_version=(
             tt_metal_version
             or packaging.pinned_ttnn_version(Path(requirements).expanduser().read_text()
@@ -1079,10 +1137,15 @@ def package_thin(
     if manifest.entrypoint is not None:
         console.note(f"arch registration: {manifest.entrypoint.arch_name}  ->  "
                      f"{manifest.entrypoint.cls}", marker="•")
+    elif manifest.deps.cohost is not None:
+        console.note(f"serves: tt-cohost {manifest.deps.cohost.sha[:9]}, members "
+                     + ", ".join(f"{m['name']} ({m['kind']}, +{m.get('port_offset', 0)})"
+                                 for m in manifest.deps.cohost.members), marker="•")
     else:
         console.note(f"serves: {manifest.deps.app}  (uvicorn, kind={manifest.deps.kind})")
     if manifest.weights:
-        console.note(f"weights (pointer): {manifest.weights.repo_id}", marker="•")
+        console.note("weights (pointer): " + ", ".join(w.repo_id for w in manifest.weight_refs),
+                     marker="•")
     card_task = manifest.card.pipeline_tag if manifest.card else None
     if card_task:
         console.note(f"task: {card_task}", marker="•")

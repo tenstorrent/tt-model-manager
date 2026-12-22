@@ -21,6 +21,10 @@ contract, the boot phases, the status endpoint and the limits.
   `cohost: all members ready`.
 - **`stop`, `logs`, `pull`, `push`** work as for any container package.
 
+A v6 thin bundle can serve the same kind of group without a base image: `package-thin --kind cohost
+--members <file> --cohost-ref <ref>` pins tt-cohost in the bundle's own venv and renders a `run.sh`
+that builds the group config. See [thin_packages.md](thin_packages.md#several-models-on-the-same-chips---kind-cohost).
+
 ## The manifest
 
 ```yaml
