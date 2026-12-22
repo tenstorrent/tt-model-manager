@@ -133,8 +133,10 @@ name the default with `--default-profile <name>` (otherwise the first profile is
 bundle with no profiles has one launch config, exactly as before.
 
 The profiles file is a YAML list. Every field except `name` is optional, and a field a profile
-leaves out inherits the bundle-level value from `--device-count`, `--mesh`, `--mesh-fabric`,
-`--env` and `--extra-arg`:
+leaves out inherits the bundle-level value from the `package-thin` flag of the same name
+(`--device-count`, `--mesh`, `--mesh-fabric`, `--env`, `--extra-arg`, `--max-model-len`,
+`--max-num-seqs`, `--block-size`, `--trace-region-bytes`, `--tool-parser`, `--reasoning-parser`
+and `--tt-config-json`):
 
 ```yaml
 - name: bh2
@@ -149,6 +151,8 @@ leaves out inherits the bundle-level value from `--device-count`, `--mesh`, `--m
   extra_args:
     - --stage-overrides
     - {"0": {"devices": "0"}}
+  max_model_len: 32768
+  max_num_seqs: 1
 ```
 
 ```bash
@@ -156,6 +160,12 @@ tt-model package-thin ... --device-count 2 --mesh 1x2 --env FLUX3_MESH=1x2 \
   --extra-arg --stage-overrides --extra-arg '{"0": {"devices": "0,1"}}' \
   --profiles profiles.yaml --default-profile bh2
 ```
+
+The engine settings are vLLM flags, so a `tt-dit-server` profile cannot set them. `run.sh` renders
+a flag that any profile overrides inside every profile's arm, with that profile's resolved value,
+and leaves the flags no profile touches in the shared command. A bundle whose profiles set none of
+them renders the same `run.sh` as before these fields existed. `tt-model profiles` lists the
+engine settings each profile sets after its description.
 
 | field | effect |
 |---|---|
@@ -165,6 +175,9 @@ tt-model package-thin ... --device-count 2 --mesh 1x2 --env FLUX3_MESH=1x2 \
 | `mesh` | topology for `MESH_DEVICE`, e.g. `1x1`; an `NxM` mesh must match `device_count` |
 | `fabric` | fabric config; defaults to the bundle's, but a 1-chip profile runs fabric-off |
 | `env` | merged over the bundle's `--env` (the profile wins on a shared key) |
+| `max_model_len`, `max_num_seqs`, `block_size`, `trace_region_bytes` | replace the bundle's value; each must be at least 1 |
+| `tool_parser`, `reasoning_parser` | replace the bundle's parser |
+| `tt_additional_config` | a mapping merged over the bundle's `--tt-config-json` (the profile wins on a shared key); `fabric_config` and `trace_region_size` are refused, set `fabric` or `trace_region_bytes` instead |
 | `extra_args` | **replaces** the bundle's `--extra-arg` list; `[]` drops them. A YAML mapping or list item is written as one JSON token |
 
 `package-thin` refuses duplicate names, a default that is not a profile, and a mesh that does not

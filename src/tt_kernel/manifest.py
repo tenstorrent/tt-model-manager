@@ -254,9 +254,10 @@ class Deps(BaseModel):
 class ThinProfile(BaseModel):
     """A named launch variant of a v6 thin bundle: the same install, another chip count/mesh/env/args.
 
-    Unset fields inherit the bundle's values. ``env`` merges over the bundle's ``env``;
-    ``extra_args`` replaces ``resources.extra_args`` (``[]`` drops them). ``fabric`` defaults to the
-    bundle's ``mesh.fabric``, except that a 1-chip profile runs fabric-off.
+    Unset fields inherit the bundle's values. ``env`` and ``tt_additional_config`` merge over the
+    bundle's (the profile wins on a shared key); ``extra_args`` replaces ``resources.extra_args``
+    (``[]`` drops them). ``fabric`` defaults to the bundle's ``mesh.fabric``, except that a 1-chip
+    profile runs fabric-off. The engine settings mirror ``package-thin``'s flags of the same name.
     """
 
     name: str
@@ -266,6 +267,24 @@ class ThinProfile(BaseModel):
     fabric: Optional[str] = None
     env: Optional[Dict[str, str]] = None
     extra_args: Optional[List[str]] = None
+    max_model_len: Optional[int] = None
+    max_num_seqs: Optional[int] = None
+    block_size: Optional[int] = None
+    trace_region_bytes: Optional[int] = None
+    tool_parser: Optional[str] = None
+    reasoning_parser: Optional[str] = None
+    tt_additional_config: Optional[Dict[str, object]] = None
+
+    def engine_settings(self) -> Dict[str, object]:
+        """The engine settings this profile sets itself, in declaration order."""
+        return {k: v for k in THIN_PROFILE_ENGINE_FIELDS if (v := getattr(self, k)) is not None}
+
+
+# The vLLM engine settings a ThinProfile can override (run.sh renders them only for kind "vllm").
+THIN_PROFILE_ENGINE_FIELDS = ("max_model_len", "max_num_seqs", "block_size", "trace_region_bytes",
+                              "tool_parser", "reasoning_parser", "tt_additional_config")
+# --additional-config {"tt": ...} keys owned by a first-class field (mesh fabric, trace_region_bytes).
+TT_CONFIG_RESERVED = ("fabric_config", "trace_region_size")
 
 
 # A profile name is a bare word: run.sh matches it in a `case` and `serve --profile` takes it.
@@ -302,6 +321,25 @@ def check_thin_profiles(
         if kind == "tt-dit-server" and p.extra_args:
             raise ValueError(f"profile {p.name!r}: kind tt-dit-server serves its app with uvicorn "
                              "and takes no extra_args")
+        _check_profile_engine_settings(p, kind)
+
+
+def _check_profile_engine_settings(p: ThinProfile, kind: str) -> None:
+    """Raise ValueError when a profile's engine settings could not be rendered as declared."""
+    settings = p.engine_settings()
+    if settings and kind == "tt-dit-server":
+        raise ValueError(f"profile {p.name!r}: kind {kind} serves its app with uvicorn and takes "
+                         f"no engine settings ({', '.join(settings)})")
+    for k in ("max_model_len", "max_num_seqs", "block_size", "trace_region_bytes"):
+        if k in settings and settings[k] < 1:
+            raise ValueError(f"profile {p.name!r}: {k} must be at least 1")
+    for k in ("tool_parser", "reasoning_parser"):
+        if k in settings and not settings[k].strip():
+            raise ValueError(f"profile {p.name!r}: {k} is empty")
+    reserved = sorted(set(TT_CONFIG_RESERVED).intersection(p.tt_additional_config or {}))
+    if reserved:
+        raise ValueError(f"profile {p.name!r}: tt_additional_config cannot set reserved field(s) "
+                         f"{', '.join(reserved)}; use the profile's fabric or trace_region_bytes")
 
 
 class Mesh(BaseModel):
@@ -643,11 +681,26 @@ class Manifest(BaseModel):
         mesh = Mesh(devices=count, topology=topology, fabric=fabric) \
             if (base is not None or topology or fabric) else None
         resources = self.resources
+        res_update: Dict[str, object] = {
+            k: getattr(profile, k) for k in ("max_model_len", "max_num_seqs", "block_size",
+                                             "trace_region_bytes")
+            if getattr(profile, k) is not None}
         if profile.extra_args is not None:
-            resources = (resources or Resources()).model_copy(
-                update={"extra_args": list(profile.extra_args)})
+            res_update["extra_args"] = list(profile.extra_args)
+        if profile.tt_additional_config is not None:
+            res_update["tt_additional_config"] = {
+                **(resources.tt_additional_config if resources else {}),
+                **profile.tt_additional_config}
+        if res_update:
+            resources = (resources or Resources()).model_copy(update=res_update)
+        capabilities = self.capabilities
+        cap_update = {k: getattr(profile, k) for k in ("tool_parser", "reasoning_parser")
+                      if getattr(profile, k) is not None}
+        if cap_update:
+            capabilities = (capabilities or Capabilities()).model_copy(update=cap_update)
         return self.model_copy(update={
             "device_count": count, "mesh": mesh, "resources": resources,
+            "capabilities": capabilities,
             "env": {**self.env, **(profile.env or {})},
             "deps": self.deps.model_copy(update={"serve_profiles": [], "default_profile": None}),
         })
