@@ -19,7 +19,7 @@ def installed(monkeypatch, tmp_path):
     inst = tmp_path / "models" / "org" / "thin"
     inst.mkdir(parents=True)
     run_sh = inst / "run.sh"
-    run_sh.write_text("exit 0\n")
+    run_sh.write_text('echo "Application startup complete."\n')
     localdb.record(_ID, {"repo_id": _ID, "self_contained": True, "install_dir": str(inst),
                          "bundle_path": str(inst), "run_script": str(run_sh)})
 

@@ -323,7 +323,8 @@ def _install(home, *, profiles=PROFILES):
     inst = home / "models" / "org" / "thin"
     inst.mkdir(parents=True)
     run_sh = inst / "run.sh"
-    run_sh.write_text(f'echo "PROFILE=${{TT_MODEL_PROFILE:-}}" > "{inst}/seen"\n')
+    run_sh.write_text(f'echo "PROFILE=${{TT_MODEL_PROFILE:-}}" > "{inst}/seen"\n'
+                      'echo "Application startup complete."\n')
     m = _manifest(serve_profiles=list(profiles or []))
     (inst / "tt_kernel_manifest.json").write_text(m.to_json())
     localdb.record(_ID, {"repo_id": _ID, "self_contained": True, "install_dir": str(inst),

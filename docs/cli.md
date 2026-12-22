@@ -19,6 +19,7 @@ tt-model serve you/mymodel --port 8001             # serve's own option; see the
 tt-model serve you/mymodel --extra vllm-arg        # anything serve does not own is passed through to vLLM
 tt-model serve you/mymodel --profile p150         # a container package or v6 bundle: launch a named serve profile
 tt-model serve you/mymodel --detach               # start in the background and return; follow it with `logs -f`
+tt-model serve you/mymodel --foreground           # v5/v6 bundle: stay attached with the raw output (for a supervisor)
 tt-model serve you/mymodel --name b --detach       # container packages: a second, named instance (own chips + port)
 
 tt-model check "hello"                              # send the running model a request that suits it
@@ -29,7 +30,7 @@ tt-model check "a red fox" --task text-to-image -o fox.jpg   # name the task whe
 tt-model check "hello" --name b                     # send it to the instance named b
 tt-model stop you/mymodel                          # stop the running server (SIGTERM first; container or v5/v6 bundle)
 tt-model stop you/mymodel --name b                 # stop only instance b (without --name: every instance)
-tt-model logs you/mymodel -f                       # show (-f: follow) the server logs; a v5/v6 bundle needs serve --detach
+tt-model logs you/mymodel -f                       # show (-f: follow) the server logs
 tt-model ps                                        # every model server on this host: chips, endpoint, status (--json too)
 tt-model deploy up my-deployment.yaml               # several models side by side, each on its own chips + port
 ```
@@ -43,7 +44,7 @@ and go straight to launch. For a v5.1 container package, `serve` runs the image 
 [container_packages.md](container_packages.md#consuming-and-serving)).
 
 **Pass-through rule.** `--port`, `--print`, `--local-only`, `--force`, `--arch`, `--profile`,
-`--detach`, `--no-weights`, `--refresh`, `--no-update-check`, `--device-id`, and `--name` are `serve`'s
+`--detach`, `--foreground`, `--no-weights`, `--refresh`, `--no-update-check`, `--device-id`, and `--name` are `serve`'s
 own options and can appear before or after the bundle id. Anything else after the id passes through to vLLM unchanged. This rule is the
 same for every package format. `--profile` picks a serve profile of a v5.1 container package or of a
 v6 bundle that declares profiles (`serve` checks the name, and the bundle's `run.sh` applies the

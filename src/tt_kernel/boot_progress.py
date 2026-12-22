@@ -339,13 +339,14 @@ def _fmt_deadline(seconds: int) -> str:
 
 def diagnose_boot(tail: Sequence[str], *, exited: bool, target: str,
                   extra_args: Optional[Sequence[str]] = None,
-                  timeout_s: int = READY_TIMEOUT_S) -> dict:
+                  timeout_s: int = READY_TIMEOUT_S, noun: str = "container") -> dict:
     """Classify why a boot did not reach ready — text in, dict out.
 
     ``cause`` is the card title; ``detail`` one sentence of explanation; ``evidence`` one
     quoted log line; ``actions`` what to try. Never a dump of the last N lines: a container
     that CRASHED and one that is merely slow need different next steps, and the most common
-    crash here is an argument tt-model forwarded to the engine.
+    crash here is an argument tt-model forwarded to the engine. ``noun`` names what booted
+    (a v5/v6 bundle's server is a host process, not a container).
     """
     joined = "\n".join(tail)
     follow = f"tt-model logs {target} -f"
@@ -354,7 +355,7 @@ def diagnose_boot(tail: Sequence[str], *, exited: bool, target: str,
     if not exited:
         return {
             "cause": f"the server did not report ready within {_fmt_deadline(timeout_s)}",
-            "detail": "The container is still running. A cold boot JIT-compiles kernels, "
+            "detail": f"The {noun} is still running. A cold boot JIT-compiles kernels, "
                       "which can take ~10 min the first time; it may simply be slow. "
                       "TT_MODEL_READY_TIMEOUT=<seconds> raises this bound; --detach skips "
                       "the wait.",
@@ -366,7 +367,7 @@ def diagnose_boot(tail: Sequence[str], *, exited: bool, target: str,
     flag_rx = r"unrecognized arguments|error: argument|no such option"
     if bad and re.search(flag_rx, joined):
         return {
-            "cause": "the container exited — the engine rejected a flag",
+            "cause": f"the {noun} exited — the engine rejected a flag",
             "detail": f"{', '.join(bad)} was passed through to the engine, which rejected it. "
                       f"tt-model's own flags must come BEFORE the target "
                       f"(`tt-model serve --flag {target}`); anything after it goes to the "
@@ -378,11 +379,12 @@ def diagnose_boot(tail: Sequence[str], *, exited: bool, target: str,
     held_rx = r"Sysmem mapped at unexpected NOC address|CHIP_IN_USE|stale process holding"
     if re.search(held_rx, joined):
         return {
-            "cause": "the container exited — another process is holding the Tenstorrent device",
+            "cause": f"the {noun} exited — another process is holding the Tenstorrent device",
             "detail": "The card is already open in another process (usually another served "
                       "model, or a stale one that did not release it).",
             "evidence": _evidence(tail, held_rx),
-            "actions": ["docker ps            (another model server running?)",
+            "actions": [f"{'docker ps' if noun == 'container' else 'tt-model ps':<21}"
+                        "(another model server running?)",
                         "tt-model list        then `tt-model stop <that model>`",
                         "tt-smi -r            (reset the card if nothing else is using it)"],
         }
@@ -391,7 +393,7 @@ def diagnose_boot(tail: Sequence[str], *, exited: bool, target: str,
         m = re.search(r"port (\d+)", joined)
         port = m.group(1) if m else "<port>"
         return {
-            "cause": f"the container exited — port {port} is already taken",
+            "cause": f"the {noun} exited — port {port} is already taken",
             "detail": "Another process was listening on the published port when the "
                       "server tried to bind.",
             "evidence": _evidence(tail, r"Address already in use"),
@@ -399,7 +401,8 @@ def diagnose_boot(tail: Sequence[str], *, exited: bool, target: str,
         }
 
     return {
-        "cause": "the container exited before the server was ready",
+        "cause": f"the {noun} exited before "
+                 f"{'the server' if noun == 'container' else 'it'} was ready",
         "detail": "The engine stopped during boot. The reason is in what it printed on the "
                   "way out.",
         "evidence": _evidence(tail),

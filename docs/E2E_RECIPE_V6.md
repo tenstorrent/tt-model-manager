@@ -247,7 +247,10 @@ See [cli.md](cli.md#run-a-model) for the pass-through rule.
 (`TT_CACHE_PATH` and others) **inside the folder**, except the HF weights, which it reads from the
 shared HF cache. The first serve downloads weights (unless pre-fetched), builds the tensor cache,
 and JIT-compiles kernels — often 10 minutes or more on a cold cache — before it logs
-**`Application startup complete`**. Later starts are much faster.
+**`Application startup complete`**. Later starts are much faster. `serve` shows that boot as a
+checklist and returns once the server is ready, leaving it running; `tt-model logs <id> -f` shows
+the raw log and `tt-model stop <id>` stops it (see
+[thin_packages.md](thin_packages.md#serving-in-the-background)).
 
 `serve` also install-then-serves a not-yet-pulled bundle, so on a fresh host you can skip straight to
 `tt-model serve <org>/<model-name>`.
