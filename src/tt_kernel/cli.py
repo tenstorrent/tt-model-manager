@@ -1524,6 +1524,11 @@ def _prefetch_bundle_weights(entry: dict, *, local_only: bool, no_weights: bool)
         return
     from . import container_cli
 
+    if manifest.weight_refs and not (local_only or no_weights) and not hub.reachable():
+        # run.sh makes its own Hub call next; don't add a second multi-minute connect timeout.
+        console.note("the Hugging Face Hub is not answering; checking the local cache for the "
+                     "weights instead of downloading", marker="!", style="warning")
+        local_only = True
     shared = runtime.uses_shared_hf_cache(install, thin=manifest.is_thin)
     try:
         container_cli.ensure_weights(

@@ -813,6 +813,26 @@ def latest_revision(repo_id: str, revision: Optional[str] = None,
         return None
 
 
+def reachable(timeout: float = 5.0) -> bool:
+    """Does the Hub answer at all within ``timeout``? Any HTTP status counts as an answer.
+
+    A black-holed Hub makes ``snapshot_download`` wait out the OS connect timeout (minutes)
+    before it falls back to the cache, so callers that can live with the cache ask first.
+    """
+    import urllib.error
+    import urllib.request
+
+    from huggingface_hub import constants
+
+    try:
+        urllib.request.urlopen(f"{constants.ENDPOINT}/api/whoami-v2", timeout=timeout).close()
+    except urllib.error.HTTPError:
+        return True
+    except Exception:  # noqa: BLE001 — refused, timed out, DNS, TLS: no answer
+        return False
+    return True
+
+
 def download_bundle(repo_id: str, revision: Optional[str], dest: Optional[str] = None) -> Path:
     """Snapshot-download a bundle and return the local snapshot path.
 

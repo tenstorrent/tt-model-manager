@@ -18,13 +18,14 @@ import huggingface_hub
 import pytest
 from typer.testing import CliRunner
 
-from tt_kernel import cli, container_cli, localdb, metal, packaging
+from tt_kernel import cli, container_cli, hub, localdb, metal, packaging
 from tt_kernel.manifest import WeightsRef
 
 from test_pull_weights_cache import _make_pre_shared_cache, _serve_time_hub_cache
 
 _runner = CliRunner()
 _REAL_RUN = subprocess.run
+_REAL_REACHABLE = hub.reachable
 
 
 def _install(tmp_path, *, auxiliary=()):
@@ -52,7 +53,7 @@ def _install(tmp_path, *, auxiliary=()):
 
 
 @pytest.fixture
-def env(monkeypatch, tmp_path):
+def env(monkeypatch, tmp_path, real_bundle_prefetch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("TT_MODEL_MODELS_DIR", str(tmp_path / "models"))
     monkeypatch.delenv("HF_HUB_CACHE", raising=False)
@@ -193,3 +194,34 @@ def test_a_failed_fetch_still_serves_and_says_why(monkeypatch, tmp_path, env):
     assert env[-1] == "run.sh"
     assert "org/weights not downloaded" in res.output
     assert "the bundle is installed" in res.output
+
+
+def test_an_unreachable_hub_checks_the_cache_instead_of_waiting(monkeypatch, tmp_path, env):
+    """A black-holed Hub makes snapshot_download wait out the OS connect timeout (minutes),
+    and run.sh makes its own Hub call right after; the prefetch must not add a second wait."""
+    _install(tmp_path)
+    monkeypatch.setattr(cli.hub, "reachable", lambda timeout=5.0: False)
+    _fake_hub(monkeypatch, env, cached=True)
+    res = _runner.invoke(cli.app, ["serve", "org/bundle", "--no-update-check"])
+    assert res.exit_code == 0, res.output
+    assert env == [("offline", "org/weights"), "run.sh"]
+    assert "Hub is not answering" in res.output
+    assert "already on host" in res.output
+
+
+def test_reachable_is_false_when_nothing_answers(monkeypatch):
+    from huggingface_hub import constants
+
+    monkeypatch.setattr(constants, "ENDPOINT", "http://127.0.0.1:9")
+    assert _REAL_REACHABLE(timeout=1.0) is False
+
+
+def test_reachable_counts_an_http_error_as_an_answer(monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    def _401(url, timeout):
+        raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _401)
+    assert _REAL_REACHABLE() is True
