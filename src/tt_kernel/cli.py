@@ -473,11 +473,7 @@ def _classify_wheels(wheels_dir: Path) -> dict:
 
 
 def _load_thin_profiles(path: str) -> List[ThinProfile]:
-    """Read ``package-thin --profiles``: a YAML (or JSON) list of serve profiles.
-
-    A mapping or list in ``extra_args`` is written as one JSON token, so a JSON-valued vLLM flag
-    needs no quoting in YAML.
-    """
+    """Read ``package-thin --profiles``: a YAML (or JSON) list of serve profiles."""
     import yaml
 
     p = Path(path).expanduser()
@@ -487,28 +483,139 @@ def _load_thin_profiles(path: str) -> List[ThinProfile]:
         data = yaml.safe_load(p.read_text())
     except yaml.YAMLError as exc:
         raise _err(f"--profiles {path}: not valid YAML: {exc}")
+    return _parse_thin_profiles(data, f"--profiles {path}")
+
+
+def _argv_token(a) -> str:
+    """One argv token: a mapping or list becomes one JSON token, so YAML needs no quoting."""
+    return json.dumps(a) if isinstance(a, (dict, list)) else str(a)
+
+
+def _parse_thin_profiles(data, where: str) -> List[ThinProfile]:
+    """Validate a list of serve profiles read from ``where`` (used in error messages)."""
     if not isinstance(data, list) or not all(isinstance(d, dict) for d in data):
-        raise _err(f"--profiles {path}: expected a list of profiles (each a mapping with a name).")
+        raise _err(f"{where}: expected a list of profiles (each a mapping with a name).")
     known = set(ThinProfile.model_fields)
     out: List[ThinProfile] = []
     for i, d in enumerate(data):
         unknown = sorted(set(d) - known)
         if unknown:
-            raise _err(f"--profiles {path}: profile {d.get('name', i)!r} has unknown key(s) "
+            raise _err(f"{where}: profile {d.get('name', i)!r} has unknown key(s) "
                        f"{', '.join(map(str, unknown))}; allowed: {', '.join(ThinProfile.model_fields)}.")
         d = dict(d)
         if isinstance(d.get("env"), dict):
             d["env"] = {str(k): str(v) for k, v in d["env"].items()}
         if isinstance(d.get("extra_args"), list):
-            d["extra_args"] = [json.dumps(a) if isinstance(a, (dict, list)) else str(a)
-                               for a in d["extra_args"]]
+            d["extra_args"] = [_argv_token(a) for a in d["extra_args"]]
         if d.get("mesh") is not None:
             d["mesh"] = str(d["mesh"])
         try:
             out.append(ThinProfile.model_validate(d))
         except ValueError as exc:
-            raise _err(f"--profiles {path}: profile {d.get('name', i)!r}: {exc}")
+            raise _err(f"{where}: profile {d.get('name', i)!r}: {exc}")
     return out
+
+
+# package-thin --config: keys that name a file or directory resolve against the config's folder.
+_THIN_CONFIG_PATH_KEYS = frozenset({
+    "model_py", "requirements", "constraints", "plugin_wheel", "ops_wheel", "extra_code",
+    "models_wheel", "vllm_wheel", "vllm_common_requirements", "metadata", "readme", "provenance",
+    "profiles", "out",
+})
+_THIN_CONFIG_PROFILES = "tt_model.thin_config_profiles"  # ctx.meta slot for inline profiles
+
+
+def _thin_config_key(param) -> str:
+    """The config key for a package-thin parameter: its long flag in snake_case."""
+    if param.param_type_name == "argument":
+        return param.name
+    flag = next(o for o in param.opts if o.startswith("--"))
+    return flag[2:].replace("-", "_")
+
+
+def _thin_config_model(command):
+    """A pydantic model with one optional key per package-thin parameter; unknown keys fail."""
+    import typing
+    from typing import Any, Dict, Union
+
+    import pydantic
+
+    hints = typing.get_type_hints(package_thin)
+    special = {
+        "env": Union[List[str], Dict[str, Union[str, int, float, bool]]],
+        "extra_arg": List[Union[str, int, float, dict, list]],
+        "tt_config_json": Union[str, Dict[str, Any]],
+        "profiles": Union[str, List[Dict[str, Any]]],
+    }
+    fields: dict = {}
+    for param in command.params:
+        if param.name == "config":
+            continue
+        key = _thin_config_key(param)
+        fields[key] = (Optional[special.get(key, hints[param.name])], None)
+    return pydantic.create_model("ThinConfig", __config__=pydantic.ConfigDict(extra="forbid"),
+                                 **fields)
+
+
+def _thin_config_callback(ctx: typer.Context, value: Optional[str]) -> Optional[str]:
+    """Load ``package-thin --config``: its values become defaults, so a flag given on the
+    command line still wins."""
+    if not value:
+        return value
+    import difflib
+
+    import pydantic
+    import yaml
+
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise _err(f"--config {value!r} is not a file.")
+    try:
+        data = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as exc:
+        raise _err(f"--config {value}: not valid YAML: {exc}")
+    if not isinstance(data, dict):
+        raise _err(f"--config {value}: expected a mapping of package-thin options "
+                   "(the flag names in snake_case, e.g. model_py: model.py).")
+    model = _thin_config_model(ctx.command)
+    try:
+        cfg = model.model_validate(data)
+    except pydantic.ValidationError as exc:
+        e = exc.errors()[0]
+        key = ".".join(str(x) for x in e["loc"][:1])
+        if e["type"] == "extra_forbidden":
+            close = difflib.get_close_matches(key, model.model_fields, n=1)
+            hint = f" (did you mean {close[0]!r}?)" if close else ""
+            raise _err(f"--config {value}: unknown key {key!r}{hint}. Keys are package-thin's "
+                       "flags in snake_case: " + ", ".join(model.model_fields) + ".")
+        hint = (f" (quote it: {key}: \"{e['input']}\")" if e["type"] == "string_type"
+                and isinstance(e.get("input"), (int, float)) else "")
+        raise _err(f"--config {value}: key {key!r}: {e['msg']}{hint}.")
+    base = path.resolve().parent
+
+    def resolve(v: str) -> str:
+        p = Path(v).expanduser()
+        return str(p if p.is_absolute() else base / p)
+
+    by_key = {_thin_config_key(p): p for p in ctx.command.params}
+    defaults: dict = {}
+    for key, v in cfg.model_dump(exclude_unset=True).items():
+        if v is None:
+            continue
+        if key == "profiles" and isinstance(v, list):
+            ctx.meta[_THIN_CONFIG_PROFILES] = (v, f"--config {value}: profiles")
+            continue
+        if key == "env" and isinstance(v, dict):
+            v = [f"{k}={x}" for k, x in v.items()]
+        elif key == "extra_arg":
+            v = [_argv_token(a) for a in v]
+        elif key == "tt_config_json" and isinstance(v, dict):
+            v = json.dumps(v)
+        if key in _THIN_CONFIG_PATH_KEYS:
+            v = [resolve(x) for x in v] if isinstance(v, list) else resolve(v)
+        defaults[by_key[key].name] = v
+    ctx.default_map = {**(ctx.default_map or {}), **defaults}
+    return value
 
 
 @app.command(rich_help_panel="Publish models")
@@ -782,7 +889,13 @@ def package(
 @app.command(name="package-thin", rich_help_panel="Publish models",
              short_help="Package a v6 thin bundle (model.py + pip pins).")
 def package_thin(
+    ctx: typer.Context,
     repo_id: Optional[str] = typer.Argument(None, help="HF target namespace/name (omit + --out to stage only)."),
+    config: Optional[str] = typer.Option(
+        None, "--config", is_eager=True, callback=_thin_config_callback,
+        help="YAML file of package-thin options (keys are the flag names in snake_case; relative "
+        "paths resolve against the file's folder). A flag given on the command line overrides "
+        "the file's value. See docs/thin_packages.md#authoring-file."),
     model_py: str = typer.Option(..., "--model-py", help="Path to the model.py / run.py runner."),
     kind: str = typer.Option(
         "vllm", "--kind", help='Serving front end run.sh launches: "vllm" (default; needs '
@@ -970,9 +1083,13 @@ def package_thin(
         env_map[k] = v
     mesh = Mesh(devices=device_count, topology=mesh_topology, fabric=mesh_fabric) \
         if (mesh_topology or mesh_fabric) else None
-    if default_profile and not profiles_file:
+    inline_profiles = None if profiles_file else ctx.meta.get(_THIN_CONFIG_PROFILES)
+    if default_profile and not (profiles_file or inline_profiles):
         raise _err("--default-profile needs --profiles.")
-    serve_profiles = _load_thin_profiles(profiles_file) if profiles_file else []
+    if profiles_file:
+        serve_profiles = _load_thin_profiles(profiles_file)
+    else:
+        serve_profiles = _parse_thin_profiles(*inline_profiles) if inline_profiles else []
     try:
         check_thin_profiles(serve_profiles, default_profile, kind=kind,
                             device_count=device_count, mesh=mesh)

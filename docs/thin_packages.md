@@ -126,6 +126,53 @@ the generated `install.sh` and `run.sh`.
 > (`bash run.sh`); `tt-model serve` is the managed wrapper. The author does not write it.
 > `package-thin` generates it; the author writes `model.py`.
 
+## Authoring file
+Instead of passing every option as a flag, keep them in one YAML file next to `model.py`, commit
+it, and re-package with `package-thin --config <file>` ([example](../examples/thin-example.yaml)):
+
+```yaml
+name: my-model
+model_py: model.py
+extra_code: extra_code
+requirements: requirements.txt
+python: "3.12"
+arch: blackhole
+arch_name: MyModelForCausalLM
+main_class: "model:MyModelAdapter"
+weights: org/Weights-7B
+weights_revision: <sha>
+device_count: 2
+mesh: 1x2
+env: {MESH_DEVICE_SHAPE: 1x2}
+profiles:
+  - name: bh2
+  - {name: p150, device_count: 1, mesh: P150}
+out: build/bundle
+```
+
+```bash
+tt-model package-thin --config thin.yaml                     # stage to `out`
+tt-model package-thin you/my-model --config thin.yaml        # stage and push
+tt-model package-thin --config thin.yaml --max-num-seqs 8    # a flag overrides the file
+```
+
+- **Keys are the flag names in snake_case**: `--model-py` is `model_py`, `--mesh` is `mesh`,
+  `--vllm/--no-vllm` is `vllm: false`, `--private/--public` is `private: true`, and the
+  positional target is `repo_id`. An unknown key is an error that names it, and a wrong type
+  names the key and the expected type.
+- **A repeatable flag is a list** (`ops_wheel`, `verify`, `weights_allow`, `extra_arg`, ...).
+  `env` may also be a mapping, `tt_config_json` a mapping, and an `extra_arg` item that is a
+  mapping or list is written as one JSON token.
+- **`profiles`** is either a path to a profiles file or the profile list itself
+  ([Serve profiles](#serve-profiles)).
+- **Relative paths resolve against the file's folder**, not the working directory, so the file
+  works from anywhere.
+- **A flag on the command line overrides the file.** A repeatable flag replaces the file's whole
+  list, and `--profiles` replaces inline profiles.
+
+Staging from flags and from the equivalent file produce the same bundle. The file is input to
+`package-thin` only: it is not shipped in the bundle, and the published manifest is unchanged.
+
 ## Serve profiles
 One install can serve more than one hardware shape, for example a 2-chip Blackhole setup and a
 single P150. Declare each shape as a **serve profile** with `package-thin --profiles <file>`, and

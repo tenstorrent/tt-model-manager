@@ -1,0 +1,61 @@
+# A v6 thin package: the model's own code plus pip pins; install.sh builds the venv on the
+# consumer's host. Commit this file next to model.py and re-package with one command:
+#
+#   tt-model package-thin --config examples/thin-example.yaml            # stage to `out`
+#   tt-model package-thin you/my-model --config examples/thin-example.yaml   # stage and push
+#
+# Every key is a `package-thin` flag in snake_case (--model-py -> model_py, --vllm/--no-vllm ->
+# vllm, --private/--public -> private). A flag given on the command line overrides the key here.
+# Relative paths resolve against this file's folder. An unknown key is an error.
+
+name: my-model
+# The runner and the code it imports. extra_code's top-level packages go on PYTHONPATH.
+model_py: model.py
+extra_code: extra_code
+requirements: requirements.txt          # pip pins: stock ttnn and the model's deps
+constraints: constraints.txt
+python: "3.12"                          # quote it: YAML reads 3.12 as a number
+
+# Serving front end: vLLM with the vllm-tt-plugin.
+kind: vllm
+arch: blackhole
+arch_name: MyModelForCausalLM           # HF architecture registered with the plugin
+main_class: "model:MyModelAdapter"
+plugin_wheel: wheels/vllm_tt_plugin-0.1.0-py3-none-any.whl
+ops_wheel:                              # generic_op custom-op wheels (repeatable flag = list)
+  - wheels/my_model_ops-0.1.0-py3-none-any.whl
+
+# A pointer to the weights, never embedded. Pin the revision you validated.
+weights: org/Weights-7B
+weights_revision: 0123456789abcdef0123456789abcdef01234567
+
+# Hardware shape and serving limits.
+device_count: 2
+mesh: 1x2
+mesh_fabric: FABRIC_1D
+max_model_len: 32768
+max_num_seqs: 4
+block_size: 64
+tool_parser: hermes
+tt_config_json:                         # a mapping here, a JSON string on the command line
+  sample_on_device_mode: all
+env:                                    # a mapping here, KEY=VALUE flags on the command line
+  MESH_DEVICE_SHAPE: 1x2
+extra_arg: []                           # one vLLM argv token per item
+
+# Serve profiles can be inline (or a path to a profiles file).
+profiles:
+  - name: bh2
+    description: Two Blackhole chips
+  - name: p150
+    description: A single P150
+    device_count: 1
+    mesh: P150
+default_profile: bh2
+
+verify:
+  - "import ttnn, model"
+readme: README.md
+pipeline_tag: text-generation
+summary: An example model packaged as a v6 thin bundle.
+out: build/bundle

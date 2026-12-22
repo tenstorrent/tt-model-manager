@@ -81,7 +81,7 @@ There are two formats. `tt-model pull` and `tt-model serve` work the same way fo
 | What the bundle ships | The whole platform as an Open Container Initiative (OCI) image | The model code, pip pins, and a few wheels |
 | Where the platform is built | On the author's host, at `package` time | On the consumer's host, at `pull` or the first `serve`, in a virtual environment (venv) inside the install folder |
 | What the consumer needs | Docker and a Tenstorrent card | A Tenstorrent card, its firmware and driver, and SFPI, a compiler toolchain installed on the host (see [host prerequisites](docs/thin_packages.md#host-prerequisites)) |
-| Author it with | `tt-model package --container tt-model.yaml`, then `tt-model push` | `tt-model package-thin` |
+| Author it with | `tt-model package --container tt-model.yaml`, then `tt-model push` | `tt-model package-thin` (flags, or `--config thin.yaml`) |
 | Step-by-step recipe | [docs/E2E_RECIPE_V5.1.md](docs/E2E_RECIPE_V5.1.md) | [docs/E2E_RECIPE_V6.md](docs/E2E_RECIPE_V6.md) |
 | Reference | [docs/container_packages.md](docs/container_packages.md) | [docs/thin_packages.md](docs/thin_packages.md) |
 
