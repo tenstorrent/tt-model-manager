@@ -5,7 +5,7 @@
 
 import pytest
 
-from tt_kernel import container, hub
+from tt_kernel import cli, container, hub
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +52,27 @@ def real_picker(monkeypatch):
     """Undo ``_no_real_device_scan`` for a test that exercises the picker itself."""
     monkeypatch.setattr(container, "pick_free_devices", _REAL_PICK_FREE_DEVICES)
     return _REAL_PICK_FREE_DEVICES
+
+
+_REAL_PREFETCH_BUNDLE_WEIGHTS = cli._prefetch_bundle_weights
+
+
+@pytest.fixture(autouse=True)
+def _no_bundle_weights_prefetch(monkeypatch):
+    """Stop a bundle serve from downloading the manifest's (often real) weights repo.
+
+    ``serve`` prefetches a v5/v6 bundle's weights before run.sh; fixtures that pin a real
+    public repo would otherwise download gigabytes. Tests of the prefetch opt back in with
+    ``real_bundle_prefetch``.
+    """
+    monkeypatch.setattr(cli, "_prefetch_bundle_weights", lambda entry, **kw: None)
+
+
+@pytest.fixture
+def real_bundle_prefetch(monkeypatch):
+    """Undo ``_no_bundle_weights_prefetch``; the Hub counts as reachable unless re-patched."""
+    monkeypatch.setattr(cli, "_prefetch_bundle_weights", _REAL_PREFETCH_BUNDLE_WEIGHTS)
+    monkeypatch.setattr(hub, "reachable", lambda timeout=5.0: True)
 
 
 @pytest.fixture(autouse=True)

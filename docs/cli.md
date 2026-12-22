@@ -36,7 +36,9 @@ tt-model deploy up my-deployment.yaml               # several models side by sid
 `tt-model serve <id>` is the one-command path. For an already-installed bundle it runs the
 bundle's `run.sh` directly from that bundle's own venv. The host toolchain does not matter,
 because the bundle ships or builds its own. For a bundle that is not installed yet, `serve`
-downloads it, runs its `install.sh` to build the per-model venv, then serves. `run.sh` wires the
+downloads it, runs its `install.sh` to build the per-model venv, then serves. Either way it
+first puts the pinned weights in the HF cache `run.sh` reads, with progress (`--no-weights` skips
+this; `--local-only` only checks the cache; `--print` never fetches). `run.sh` wires the
 engine env and launches the OpenAI-compatible vLLM server. Repeat invocations skip the install
 and go straight to launch. For a v5.1 container package, `serve` runs the image instead (see
 [container_packages.md](container_packages.md#consuming-and-serving)).

@@ -239,13 +239,20 @@ tt-model serve <org>/<model-name>                    # launches the OpenAI-compa
 tt-model serve <org>/<model-name> --port 8001        # serve's own option; other args pass through to vLLM
 tt-model serve <org>/<model-name> --print            # print the fully-resolved command + env, don't run
 tt-model serve <org>/<model-name> --no-update-check  # skip the "is there a newer revision?" check
+tt-model serve <org>/<model-name> --no-weights       # don't prefetch; the model downloads its own weights
 ```
 
 See [cli.md](cli.md#run-a-model) for the pass-through rule.
 
 `serve` runs the bundle's `run.sh` in the bundle's **own venv**, pointing every cache and home
 (`TT_CACHE_PATH` and others) **inside the folder**, except the HF weights, which it reads from the
-shared HF cache. The first serve downloads weights (unless pre-fetched), builds the tensor cache,
+shared HF cache. Before it runs `run.sh`, `serve` puts the pinned weights (and any auxiliary
+weights) into the HF cache `run.sh` reads, the same way a v5.1 container serve does: a resumable
+download with progress, a refusal when the disk cannot hold them, and a named cause for a gated or
+unreachable repo (a failed fetch warns and still serves). When the cache is already complete this
+is a quick metadata check. `--no-weights` skips it and leaves the download to the model at first
+load; `--local-only` makes no network call and only notes missing weights; `--print` never fetches.
+The first serve then builds the tensor cache
 and JIT-compiles kernels — often 10 minutes or more on a cold cache — before it logs
 **`Application startup complete`**. Later starts are much faster.
 

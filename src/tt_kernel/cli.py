@@ -1508,13 +1508,45 @@ def _bundle_profile(entry: dict, repo_id: str, *, profile: Optional[str],
     return profile
 
 
+def _prefetch_bundle_weights(entry: dict, *, local_only: bool, no_weights: bool) -> None:
+    """Put a v5/v6 bundle's pinned weights in the hub cache its ``run.sh`` reads, before launch.
+
+    The same ``ensure_weights`` a container serve uses (resumable, progress, gated/disk/offline
+    handling), pointed at ``runtime.serve_hub_cache`` so the snapshot lands where run.sh looks.
+    """
+    install = entry.get("install_dir") or entry.get("bundle_path")
+    if not install:
+        return
+    install = Path(install)
+    try:
+        manifest = Manifest.from_json((install / MANIFEST_NAME).read_text())
+    except (OSError, ValueError):
+        return
+    from . import container_cli
+
+    if manifest.weight_refs and not (local_only or no_weights) and not hub.reachable():
+        # run.sh makes its own Hub call next; don't add a second multi-minute connect timeout.
+        console.note("the Hugging Face Hub is not answering; checking the local cache for the "
+                     "weights instead of downloading", marker="!", style="warning")
+        local_only = True
+    shared = runtime.uses_shared_hf_cache(install, thin=manifest.is_thin)
+    try:
+        container_cli.ensure_weights(
+            manifest, entry.get("repo_id"), local_only=local_only, no_weights=no_weights,
+            cache_dir=runtime.serve_hub_cache(install, thin=shared), bundle=True)
+    except container_cli.ContainerCliError as e:
+        raise _err(str(e))
+
+
 def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional[List[str]] = None,
-                          profile: Optional[str] = None) -> None:
+                          profile: Optional[str] = None, local_only: bool = False,
+                          no_weights: bool = False) -> None:
     """Serve a v5 self-contained bundle by running its own ``run.sh`` in its own venv.
 
     ``run.sh`` wires the engine env (LD_PRELOAD of _ttnncpp.so, TT_METAL_HOME, EXTRA_MODELS_DIR,
     fabric-off) and launches the OpenAI server from the bundle's venv — no host stack involved.
     ``profile`` picks one of a v6 bundle's serve profiles (run.sh reads ``TT_MODEL_PROFILE``).
+    The pinned weights are fetched first (``_prefetch_bundle_weights``), except under --print.
     """
     run_script = entry.get("run_script")
     if not run_script or not Path(run_script).is_file():
@@ -1530,6 +1562,7 @@ def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional
         # resolved command + env instead of the bare `bash run.sh` line.
         subprocess.run(argv, env={**env, "TT_MODEL_PRINT": "1"})
         return
+    _prefetch_bundle_weights(entry, local_only=local_only, no_weights=no_weights)
     # run.sh execs the server, so the PID bash writes here is the server's own.
     pid_file = _install_root(entry) / SERVE_PID_FILE
     argv = ["bash", "-c", 'echo $$ > "$0" && exec "$@"', str(pid_file), *argv]
@@ -1688,9 +1721,9 @@ def serve(
     follow: bool = typer.Option(False, "--follow", hidden=True,
                                 help="Deprecated: watching the boot is the default now."),
     no_weights: bool = typer.Option(
-        False, "--no-weights", help="For a container package: don't fetch missing weights "
-        "before boot. They are downloaded inside the container instead (same bind-mounted "
-        "cache, but slower and with no progress shown here). Also the escape hatch for a "
+        False, "--no-weights", help="Don't fetch missing weights before boot. The model "
+        "downloads them itself instead (inside the container for a container package; same "
+        "HF cache, but slower and with no progress shown here). Also the escape hatch for a "
         "package that pins the weights path into its serve env: serve then warns about an "
         "incomplete cache instead of refusing to boot."
     ),
@@ -1839,7 +1872,8 @@ def serve(
             _warn_if_update_available(repo_id, entry)
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
                               profile=_bundle_profile(entry, repo_id, profile=profile,
-                                                      device_id=device_id, name=name))
+                                                      device_id=device_id, name=name),
+                              local_only=local_only, no_weights=no_weights)
         return
 
     if local_only:
@@ -1867,7 +1901,8 @@ def serve(
     if entry and entry.get("self_contained"):
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
                               profile=_bundle_profile(entry, repo_id, profile=profile,
-                                                      device_id=device_id, name=name))
+                                                      device_id=device_id, name=name),
+                              no_weights=no_weights)
 
 
 # ---------------------------------------------------------------------------- check
