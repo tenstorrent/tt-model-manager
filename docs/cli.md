@@ -18,6 +18,7 @@ tt-model serve you/mymodel --local-only            # require an installed bundle
 tt-model serve you/mymodel --port 8001             # serve's own option; see the pass-through rule below
 tt-model serve you/mymodel --extra vllm-arg        # anything serve does not own is passed through to vLLM
 tt-model serve you/mymodel --profile p150         # a container package or v6 bundle: launch a named serve profile
+tt-model serve you/mymodel --detach               # start in the background and return; follow it with `logs -f`
 tt-model serve you/mymodel --name b --detach       # container packages: a second, named instance (own chips + port)
 
 tt-model check "hello"                              # send the running model a request that suits it
@@ -28,7 +29,7 @@ tt-model check "a red fox" --task text-to-image -o fox.jpg   # name the task whe
 tt-model check "hello" --name b                     # send it to the instance named b
 tt-model stop you/mymodel                          # stop the running server (SIGTERM first; container or v5/v6 bundle)
 tt-model stop you/mymodel --name b                 # stop only instance b (without --name: every instance)
-tt-model logs you/mymodel                          # container packages: show the server logs
+tt-model logs you/mymodel -f                       # show (-f: follow) the server logs; a v5/v6 bundle needs serve --detach
 tt-model ps                                        # every model server on this host: chips, endpoint, status (--json too)
 tt-model deploy up my-deployment.yaml               # several models side by side, each on its own chips + port
 ```
