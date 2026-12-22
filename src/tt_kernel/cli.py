@@ -1513,13 +1513,15 @@ def _bundle_profile(entry: dict, repo_id: str, *, profile: Optional[str],
 
 
 def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional[List[str]] = None,
-                          profile: Optional[str] = None, detach: bool = False) -> None:
+                          profile: Optional[str] = None, detach: bool = False,
+                          foreground: bool = False) -> None:
     """Serve a v5 self-contained bundle by running its own ``run.sh`` in its own venv.
 
     ``run.sh`` wires the engine env (LD_PRELOAD of _ttnncpp.so, TT_METAL_HOME, EXTRA_MODELS_DIR,
     fabric-off) and launches the OpenAI server from the bundle's venv — no host stack involved.
     ``profile`` picks one of a v6 bundle's serve profiles (run.sh reads ``TT_MODEL_PROFILE``).
-    ``detach`` starts it in its own session with its output in ``SERVE_LOG_FILE`` and returns.
+    The server runs in its own session with its output in ``SERVE_LOG_FILE``; serve watches the
+    boot until ready, unless ``detach`` (return at once) or ``foreground`` (attach, as run.sh).
     """
     run_script = entry.get("run_script")
     if not run_script or not Path(run_script).is_file():
@@ -1546,6 +1548,9 @@ def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional
     if detach:
         _start_detached(entry, argv, env, extra_args or [])
         return
+    if not foreground:
+        _serve_and_watch(entry, argv, env, extra_args or [])
+        return
     try:
         raise typer.Exit(code=subprocess.run(argv, env=env).returncode)
     except KeyboardInterrupt:
@@ -1565,6 +1570,13 @@ def _last_port(argv: List[str]) -> str:
     return port
 
 
+def _spawn_logged(entry: dict, argv: List[str], env: dict) -> subprocess.Popen:
+    """Start ``argv`` in its own session with its output in the install's log."""
+    with open(_install_root(entry) / SERVE_LOG_FILE, "wb") as log:
+        return subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+
+
 def _start_detached(entry: dict, argv: List[str], env: dict, extra_args: List[str]) -> None:
     """Start ``argv`` in its own session, output to the install's log, and return once it runs."""
     import time
@@ -1572,9 +1584,7 @@ def _start_detached(entry: dict, argv: List[str], env: dict, extra_args: List[st
     repo = entry.get("repo_id")
     install = _install_root(entry)
     log_file = install / SERVE_LOG_FILE
-    with open(log_file, "wb") as log:
-        proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=log,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+    proc = _spawn_logged(entry, argv, env)
     deadline = time.monotonic() + DETACH_GRACE_S
     while proc.poll() is None and time.monotonic() < deadline:
         time.sleep(0.1)
@@ -1589,6 +1599,92 @@ def _start_detached(entry: dict, argv: List[str], env: dict, extra_args: List[st
         console.note(f"endpoint (once ready):  http://127.0.0.1:{port}", marker="→", wrap=False)
     console.note(f"follow the boot:        tt-model logs {repo} -f", marker="→", wrap=False)
     console.note(f"stop it:                tt-model stop {repo}", marker="→", wrap=False)
+
+
+def _bundle_launcher(mani: Optional[Manifest]):
+    """The container launcher matching a bundle's serving kind: its boot phases, ready line, card."""
+    from .launchers import KINDS
+
+    kind = mani.deps.kind if mani is not None and mani.deps is not None else "vllm"
+    return KINDS.get(kind) or KINDS["vllm-plugin"]
+
+
+def _wait_ready_log(log_file: Path, proc: subprocess.Popen, probe: str, timeout_s: int,
+                    on_line) -> "container.ReadyResult":
+    """Follow ``log_file`` until ``probe`` appears, ``proc`` exits, or ``timeout_s`` passes."""
+    import time
+    from collections import deque
+
+    started = time.monotonic()
+    tail: deque = deque(maxlen=40)
+    buf = ""
+    with open(log_file, errors="replace") as f:  # universal newlines: tqdm's \r ends a line too
+        while True:
+            exited = proc.poll() is not None  # before the read, so the last output is seen
+            chunk = f.read()
+            *lines, buf = (buf + chunk).split("\n")
+            for line in lines:
+                tail.append(line)
+                on_line(line)
+                if probe in line:
+                    return container.ReadyResult(True, False, list(tail)[-20:],
+                                                 time.monotonic() - started)
+            if exited:
+                return container.ReadyResult(False, True, [*tail, buf][-20:],
+                                             time.monotonic() - started)
+            if time.monotonic() - started >= timeout_s:
+                return container.ReadyResult(False, False, list(tail)[-20:],
+                                             time.monotonic() - started)
+            if not chunk:
+                time.sleep(0.2)
+
+
+def _serve_and_watch(entry: dict, argv: List[str], env: dict, extra_args: List[str]) -> None:
+    """Start the server in the background and show its boot as a checklist until it is ready."""
+    from . import container_cli
+    from .boot_progress import BootTracker, diagnose_boot
+
+    repo = entry.get("repo_id")
+    try:
+        timeout_s = container.ready_timeout_s()
+    except container.ContainerError as e:
+        raise _err(str(e))
+    mani = _installed_manifest(entry)
+    launcher = _bundle_launcher(mani)
+    probe = launcher.ready_probe(mani)
+    tracker = BootTracker(launcher.boot_phases(mani), probe)
+    install = _install_root(entry)
+    result = None
+    try:
+        with console.checklist() as view:
+            view.begin(f"starting {repo}")
+            proc = _spawn_logged(entry, argv, env)
+            view.done("server started", f"pid {proc.pid}")
+            view.begin("waiting for the engine", placeholder=True)
+            result = _wait_ready_log(install / SERVE_LOG_FILE, proc, probe, timeout_s,
+                                     container_cli._feed(tracker, view))
+            if result.ready:
+                if view.active:
+                    view.done()
+                view.clear()
+    except KeyboardInterrupt:
+        # Only the watching stopped: the server runs in its own session and keeps booting.
+        console.console.print(console.notice_panel(
+            "[warning]stopped watching — the server is still booting[/warning]",
+            [f"[muted]follow it:  tt-model logs {repo} -f[/muted]",
+             f"[muted]stop it:    tt-model stop {repo}[/muted]"],
+        ))
+        raise typer.Exit(code=130)
+    if not result.ready:
+        if result.exited:
+            (install / SERVE_PID_FILE).unlink(missing_ok=True)
+        diag = diagnose_boot(tracker.evidence() or result.tail, exited=result.exited, target=repo,
+                             extra_args=extra_args, timeout_s=timeout_s, noun="server")
+        raise _fail_card(f"serve {repo}", diag)
+    console.milestone(f"{repo} ready  {console.fmt_duration(view.elapsed)}")
+    port = _last_port(extra_args) or str(DEFAULT_PORT)
+    console.console.print(container_cli._ready_card(
+        repo, f"http://127.0.0.1:{port}", repo, openai_compatible=launcher.OPENAI_COMPATIBLE))
 
 
 def _logs_self_contained(entry: dict, target: str, *, follow: bool) -> int:
@@ -1761,9 +1857,14 @@ def serve(
         "A bundle without profiles has one launch config, so it is ignored there, with a note."
     ),
     detach: bool = typer.Option(
-        False, "--detach", help="Start the server in the background and return at once. "
-        "A container package otherwise watches the boot until the server is ready; a v5/v6 "
-        "bundle otherwise runs in the foreground. Follow the output with `tt-model logs <id> -f`."
+        False, "--detach", help="Start the server in the background and return at once, "
+        "instead of watching the boot until the server is ready. Follow the output with "
+        "`tt-model logs <id> -f`."
+    ),
+    foreground: bool = typer.Option(
+        False, "--foreground", help="For a v5/v6 bundle: run the server attached to this "
+        "terminal with its raw output, until it exits or Ctrl-C stops it (for a process "
+        "supervisor), instead of watching the boot and returning once it is ready."
     ),
     follow: bool = typer.Option(False, "--follow", hidden=True,
                                 help="Deprecated: watching the boot is the default now."),
@@ -1812,6 +1913,8 @@ def serve(
     """
     repo_id, revision = _split_revision(repo_id)
     extra_args = list(ctx.args)  # anything after the bundle id is passed through to vLLM
+    if detach and foreground:
+        raise _err("--detach and --foreground contradict each other; pick one.")
 
     # --- container (v5.1) --------------------------------------------------------------
     # A pulled package, or a local manifest path (how an author serves a build before
@@ -1920,7 +2023,7 @@ def serve(
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
                               profile=_bundle_profile(entry, repo_id, profile=profile,
                                                       device_id=device_id, name=name),
-                              detach=detach)
+                              detach=detach, foreground=foreground)
         return
 
     if local_only:
@@ -1949,7 +2052,7 @@ def serve(
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
                               profile=_bundle_profile(entry, repo_id, profile=profile,
                                                       device_id=device_id, name=name),
-                              detach=detach)
+                              detach=detach, foreground=foreground)
 
 
 # ---------------------------------------------------------------------------- check

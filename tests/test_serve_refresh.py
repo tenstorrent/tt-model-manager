@@ -117,6 +117,7 @@ def _stub_serve_run(monkeypatch):
             returncode = 0
         return _R()
     monkeypatch.setattr(cli.subprocess, "run", _fake_run)
+    monkeypatch.setattr(cli, "_serve_and_watch", lambda entry, argv, env, extra: _fake_run(argv))
 
 
 # --------------------------------------------------------------------------- happy path
@@ -467,6 +468,7 @@ def test_bundle_serve_defaults_to_port_20000_or_walks_upward(monkeypatch, tmp_pa
         return _R()
 
     monkeypatch.setattr(cli.subprocess, "run", _fake_run)
+    monkeypatch.setattr(cli, "_serve_and_watch", lambda entry, argv, env, extra: _fake_run(argv))
     res = _runner.invoke(cli.app, ["serve", _ID, "--no-update-check"])
     assert res.exit_code == 0, res.output
     launch = argvs[-1]
@@ -487,6 +489,7 @@ def test_bundle_serve_explicit_port_suppresses_the_default(monkeypatch, tmp_path
         return _R()
 
     monkeypatch.setattr(cli.subprocess, "run", _fake_run)
+    monkeypatch.setattr(cli, "_serve_and_watch", lambda entry, argv, env, extra: _fake_run(argv))
     res = _runner.invoke(cli.app, ["serve", "--port", "7009", _ID, "--no-update-check"])
     assert res.exit_code == 0, res.output
     launch = argvs[-1]

@@ -238,9 +238,9 @@ above in a suggested workflow. In particular:
   guards), and `import model` loaded the adapter from `extra_code/`.
 - **After pull:** `install.sh` succeeded; `<install>/venv/bin/python` exists.
 - **After serve:** the log reaches **`Application startup complete`**. Model load plus JIT warmup
-  takes minutes on a single chip; wait rather than declaring failure early. For a container
-  package, `tt-model serve` itself waits and shows the boot as a checklist ending in a ready
-  card; `--detach` skips the wait.
+  takes minutes on a single chip; wait rather than declaring failure early. `tt-model serve`
+  itself waits and shows the boot as a checklist ending in a ready card (a container package or
+  a v5/v6 bundle); `--detach` skips the wait, and `tt-model logs <id> -f` shows the raw log.
 - **Only then** run the `curl` and confirm the text is coherent. Report the real result; if a step
   failed, say so with the output.
 

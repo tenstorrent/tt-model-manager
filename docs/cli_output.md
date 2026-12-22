@@ -57,10 +57,10 @@ belongs to the served process rather than the CLI, and stays as-is.
 
 ## The serve boot checklist
 
-`serve` on a container package watches the boot through `console.checklist()`: a vertical
+`serve` on a container package or a v5/v6 bundle watches the boot through `console.checklist()`: a vertical
 list where only the active row is live (`⠹ label  ▕████░░░░▏ 12/32 · 38%  0:42`) and every
 finished row is printed once. The rows come from `boot_progress.BootTracker`, a pure parser
-over the container log (`tests/fixtures/boot_logs` are real boots). Raw log lines reach the
+over the container log, or a bundle's `.serve.log` (`tests/fixtures/boot_logs` are real boots). Raw log lines reach the
 terminal only under `-v`. On success `view.clear()` erases the whole list (a known count of
 rows, so a fixed number of cursor-ups) and re-prints the `!` warnings. On failure the list
 stays and a `failure_card` built by `boot_progress.diagnose_boot` follows. Only one checklist

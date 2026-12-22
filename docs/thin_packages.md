@@ -128,23 +128,28 @@ the generated `install.sh` and `run.sh`.
 
 ## Serving in the background
 
-`tt-model serve <id>` runs a v6 bundle's `run.sh` in the foreground: its output goes to the
-terminal and Ctrl-C stops the server. `tt-model serve <id> --detach` starts it in its own
-session instead, writes its output to `.serve.log` in the install folder (beside the `.serve.pid`
-file `stop` and `ps` read), and returns once the server is running. If `run.sh` exits within the
-first couple of seconds, `serve` fails with the tail of that log instead.
+`tt-model serve <id>` serves a v6 bundle the way it serves a container package. It starts
+`run.sh` in its own session with its output in `.serve.log` in the install folder (beside the
+`.serve.pid` file `stop` and `ps` read), and shows the boot as a checklist of its landmarks:
+engine started, device opened, weights loaded, KV cache configured, warmed up. When the log
+reaches the ready line (`Application startup complete`) the list is replaced by one `✓ ready`
+line and a card with the endpoint, and `serve` returns with the server still running. A
+`tt-dit-server` bundle gets the same landmarks as the container kind of that name. If the server
+exits during boot, or is not ready within `TT_MODEL_READY_TIMEOUT` seconds (default 4 hours),
+`serve` prints a diagnosis card instead. Ctrl-C during the boot stops the watching, not the server.
 
 ```bash
-tt-model serve you/mymodel --detach
-tt-model logs you/mymodel -f      # follow the boot; returns when the server exits
+tt-model serve you/mymodel              # watch the boot, return once ready
+tt-model serve you/mymodel --detach     # return as soon as the server is running
+tt-model logs you/mymodel -f            # the raw server output; returns when the server exits
 tt-model stop you/mymodel
 ```
 
-`--detach` returns without waiting for the model to load; wait for `Application startup complete`
-in the log before sending requests. Each serve starts a new log, and `stop` keeps it, so
-`tt-model logs` still shows why the last run ended. A second `serve` of the same install is
-refused while one is running. A server started in the foreground keeps no log, so `logs` points
-at the terminal that started it.
+`--detach` skips the wait. If `run.sh` exits within the first couple of seconds, it fails with the
+tail of the log instead. `--foreground` keeps `run.sh` attached to the terminal with its raw
+output, until it exits or Ctrl-C stops it, for a process supervisor that expects `serve` to keep
+running. Each serve starts a new log, and `stop` keeps it, so `tt-model logs` still shows why the
+last run ended. A second `serve` of the same install is refused while one is running.
 
 ## Serve profiles
 One install can serve more than one hardware shape, for example a 2-chip Blackhole setup and a

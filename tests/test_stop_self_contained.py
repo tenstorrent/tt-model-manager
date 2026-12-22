@@ -40,7 +40,7 @@ def _spawn(argv0):
     return p
 
 
-def test_serve_records_the_pid_that_runs_run_sh(install, monkeypatch):
+def test_foreground_serve_records_the_pid_that_runs_run_sh(install, monkeypatch):
     real_run = subprocess.run
     during = {}
 
@@ -50,7 +50,8 @@ def test_serve_records_the_pid_that_runs_run_sh(install, monkeypatch):
         return r
 
     monkeypatch.setattr(cli.subprocess, "run", _run)
-    res = _runner.invoke(cli.app, ["serve", _ID, "--local-only", "--port", "20000"])
+    res = _runner.invoke(cli.app, ["serve", _ID, "--local-only", "--port", "20000",
+                                   "--foreground"])
     assert res.exit_code == 0, res.output
     assert during["pid"] == (install / "seen.pid").read_text().strip()
     assert not (install / cli.SERVE_PID_FILE).exists()  # cleaned up once the server exits
