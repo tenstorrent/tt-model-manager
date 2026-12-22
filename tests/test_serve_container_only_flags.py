@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 
-"""`serve --profile` / `--device-id` on a v5/v6 bundle: ignored, but not silently."""
+"""`serve --profile` / `--name` on a v5/v6 bundle: ignored, but not silently."""
 
 import pytest
 from typer.testing import CliRunner
@@ -26,8 +26,8 @@ def installed(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("flags, named", [
     (["--profile", "batch32"], ["--profile"]),
-    (["--device-id", "0,1"], ["--device-id"]),
-    (["--profile", "batch32", "--device-id", "0,1"], ["--profile", "--device-id"]),
+    (["--name", "b"], ["--name"]),
+    (["--profile", "batch32", "--name", "b"], ["--profile", "--name"]),
 ])
 def test_container_only_flags_on_a_bundle_are_reported(installed, flags, named):
     res = _runner.invoke(cli.app, ["serve", _ID, "--local-only", *flags])
