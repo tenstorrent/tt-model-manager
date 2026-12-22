@@ -169,6 +169,26 @@ bundle needs no docker: when docker cannot be asked, only host processes are che
 If `TT_VISIBLE_DEVICES` or `TT_METAL_VISIBLE_DEVICES` is already set in the environment (by an
 operator or a scheduler), `serve` leaves the choice to it and does not pick.
 
+## Several instances
+
+`tt-model serve <id> --name <name>` runs another instance of the same install, as it does for a
+container package. Each instance has its own pid and log file (`.serve.<name>.pid`,
+`.serve.<name>.log`), its own chips (picked so they do not collide, see
+[Chip placement](#chip-placement)) and its own port (the walk from 20000 also skips the ports of
+bundle servers still booting). A name is lowercase letters, digits and `-`, up to 32 characters.
+
+```bash
+tt-model serve you/mymodel --name a --detach
+tt-model serve you/mymodel --name b --detach
+tt-model ps                          # both, with their chips and endpoints
+tt-model logs you/mymodel --name b -f
+tt-model check "hello" --name b
+tt-model stop you/mymodel --name a   # without --name: every instance
+```
+
+Serving a name that is already running is refused. `logs` without `--name` shows the unnamed
+instance, or the first named one when there is no unnamed one.
+
 ## Serve profiles
 One install can serve more than one hardware shape, for example a 2-chip Blackhole setup and a
 single P150. Declare each shape as a **serve profile** with `package-thin --profiles <file>`, and

@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -1472,6 +1473,28 @@ SERVE_PID_FILE = ".serve.pid"
 SERVE_LOG_FILE = ".serve.log"
 # How long `serve --detach` watches run.sh before returning, to report one that dies at once.
 DETACH_GRACE_S = 2.0
+_SERVE_FILE_RE = re.compile(r"\.serve(?:\.([a-z0-9][a-z0-9-]*))?\.(?:pid|log)")
+
+
+def _serve_file(entry: dict, instance: Optional[str], name: str) -> Path:
+    """``name`` (the pid or log file) of a bundle server: ``.serve.<instance>.pid`` when named."""
+    return _install_root(entry) / (name.replace(".serve.", f".serve.{instance}.", 1)
+                                   if instance else name)
+
+
+def _bundle_instances(entry: dict) -> List[str]:
+    """The instances with a pid or log file in this install ("" is the unnamed one)."""
+    try:
+        found = {m.group(1) or "" for m in map(_SERVE_FILE_RE.fullmatch,
+                                                (p.name for p in _install_root(entry).iterdir())) if m}
+    except OSError:
+        return []
+    return sorted(found)
+
+
+def _what(entry: dict, instance: Optional[str]) -> str:
+    """How the user names this server on the command line: ``org/m`` or ``org/m --name b``."""
+    return f"{entry.get('repo_id')}{f' --name {instance}' if instance else ''}"
 
 
 def _install_root(entry: dict) -> Path:
@@ -1488,22 +1511,17 @@ def _installed_manifest(entry: dict) -> Optional[Manifest]:
         return None
 
 
-def _bundle_profile(entry: dict, repo_id: str, *, profile: Optional[str],
-                    device_id: Optional[str], name: Optional[str]) -> Optional[str]:
+def _bundle_profile(entry: dict, repo_id: str, *, profile: Optional[str]) -> Optional[str]:
     """``serve --profile`` for a v5/v6 bundle: the profile to launch, checked against the bundle.
 
-    A bundle without serve profiles has one launch config, so the flag is ignored there, as
-    ``--name`` always is; say so rather than drop them silently.
+    A bundle without serve profiles has one launch config, so the flag is ignored there; say so
+    rather than drop it silently.
     """
     mani = _installed_manifest(entry)
     profiled = mani is not None and bool(mani.thin_profiles)
-    ignored = [f for f, v in (("--profile", None if profiled else profile),
-                              ("--name", name)) if v]
-    if ignored:
-        one = len(ignored) == 1
-        console.note(f"{' and '.join(ignored)} {'applies' if one else 'apply'} only to container "
-                     f"packages; {repo_id} is a v5/v6 bundle with one launch config, so "
-                     f"{'it was' if one else 'they were'} ignored", marker="•")
+    if profile and not profiled:
+        console.note(f"--profile applies only to container packages and v6 bundles with serve "
+                     f"profiles; {repo_id} has one launch config, so it was ignored", marker="•")
     if not profiled or profile is None:
         return None
     if profile not in [p.name for p in mani.thin_profiles]:
@@ -1514,7 +1532,8 @@ def _bundle_profile(entry: dict, repo_id: str, *, profile: Optional[str],
 
 def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional[List[str]] = None,
                           profile: Optional[str] = None, detach: bool = False,
-                          foreground: bool = False, device_id: Optional[str] = None) -> None:
+                          foreground: bool = False, device_id: Optional[str] = None,
+                          instance: Optional[str] = None) -> None:
     """Serve a v5 self-contained bundle by running its own ``run.sh`` in its own venv.
 
     ``run.sh`` wires the engine env (LD_PRELOAD of _ttnncpp.so, TT_METAL_HOME, EXTRA_MODELS_DIR,
@@ -1523,18 +1542,24 @@ def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional
     The server runs in its own session with its output in ``SERVE_LOG_FILE``; serve watches the
     boot until ready, unless ``detach`` (return at once) or ``foreground`` (attach, as run.sh).
     ``device_id`` pins its chips; otherwise free ones are picked (see ``_bundle_chips``).
+    ``instance`` names one of several servers of this install, each with its own pid and log.
     """
     run_script = entry.get("run_script")
     if not run_script or not Path(run_script).is_file():
         raise _err(f"Self-contained bundle for {entry.get('repo_id')} is missing its run.sh "
                    f"({run_script}). Re-run `tt-model pull {entry.get('repo_id')}`.")
     argv = ["bash", str(run_script), *(extra_args or [])]
+    if instance:
+        try:
+            container.check_instance_name(instance)
+        except container.ContainerError as e:
+            raise _err(str(e))
     if not print_only:
-        running = _bundle_server(entry)
+        running = _bundle_server(entry, instance)
         if running:
-            repo = entry.get("repo_id")
-            raise _err(f"{repo} is already being served ({running['name']}). "
-                       f"Stop it first:  tt-model stop {repo}")
+            what = _what(entry, instance)
+            raise _err(f"{what} is already being served ({running['name']}). Stop it first:  "
+                       f"tt-model stop {what}   (or serve another instance with --name <name>)")
     env = {**os.environ, **({"TT_MODEL_PROFILE": profile} if profile else {}),
            **_bundle_chips(entry, profile=profile, device_id=device_id, print_only=print_only)}
     typer.secho(f"[vLLM self-contained: {entry.get('repo_id')}"
@@ -1546,13 +1571,13 @@ def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional
         subprocess.run(argv, env={**env, "TT_MODEL_PRINT": "1"})
         return
     # run.sh execs the server, so the PID bash writes here is the server's own.
-    pid_file = _install_root(entry) / SERVE_PID_FILE
+    pid_file = _serve_file(entry, instance, SERVE_PID_FILE)
     argv = ["bash", "-c", 'echo $$ > "$0" && exec "$@"', str(pid_file), *argv]
     if detach:
-        _start_detached(entry, argv, env, extra_args or [])
+        _start_detached(entry, argv, env, extra_args or [], instance=instance)
         return
     if not foreground:
-        _serve_and_watch(entry, argv, env, extra_args or [])
+        _serve_and_watch(entry, argv, env, extra_args or [], instance=instance)
         return
     try:
         raise typer.Exit(code=subprocess.run(argv, env=env).returncode)
@@ -1625,36 +1650,36 @@ def _last_port(argv: List[str]) -> str:
     return port
 
 
-def _spawn_logged(entry: dict, argv: List[str], env: dict) -> subprocess.Popen:
-    """Start ``argv`` in its own session with its output in the install's log."""
-    with open(_install_root(entry) / SERVE_LOG_FILE, "wb") as log:
+def _spawn_logged(log_file: Path, argv: List[str], env: dict) -> subprocess.Popen:
+    """Start ``argv`` in its own session with its output in ``log_file``."""
+    with open(log_file, "wb") as log:
         return subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=log,
                                 stderr=subprocess.STDOUT, start_new_session=True)
 
 
-def _start_detached(entry: dict, argv: List[str], env: dict, extra_args: List[str]) -> None:
+def _start_detached(entry: dict, argv: List[str], env: dict, extra_args: List[str], *,
+                    instance: Optional[str] = None) -> None:
     """Start ``argv`` in its own session, output to the install's log, and return once it runs."""
     import time
 
-    repo = entry.get("repo_id")
-    install = _install_root(entry)
-    log_file = install / SERVE_LOG_FILE
-    proc = _spawn_logged(entry, argv, env)
+    what = _what(entry, instance)
+    log_file = _serve_file(entry, instance, SERVE_LOG_FILE)
+    proc = _spawn_logged(log_file, argv, env)
     deadline = time.monotonic() + DETACH_GRACE_S
     while proc.poll() is None and time.monotonic() < deadline:
         time.sleep(0.1)
     if proc.returncode is not None:
-        (install / SERVE_PID_FILE).unlink(missing_ok=True)
+        _serve_file(entry, instance, SERVE_PID_FILE).unlink(missing_ok=True)
         tail = log_file.read_text(errors="replace").splitlines()[-20:]
-        raise _err("\n".join([f"{repo} exited at once (exit code {proc.returncode}):", *tail,
+        raise _err("\n".join([f"{what} exited at once (exit code {proc.returncode}):", *tail,
                                f"Full log: {log_file}"]))
     chips = f", chips {env[container.CLAIM_ENV]}" if container.CLAIM_ENV in env else ""
-    console.milestone(f"started {repo} in the background (pid {proc.pid}{chips})")
+    console.milestone(f"started {what} in the background (pid {proc.pid}{chips})")
     port = _last_port(extra_args)
     if port:
         console.note(f"endpoint (once ready):  http://127.0.0.1:{port}", marker="→", wrap=False)
-    console.note(f"follow the boot:        tt-model logs {repo} -f", marker="→", wrap=False)
-    console.note(f"stop it:                tt-model stop {repo}", marker="→", wrap=False)
+    console.note(f"follow the boot:        tt-model logs {what} -f", marker="→", wrap=False)
+    console.note(f"stop it:                tt-model stop {what}", marker="→", wrap=False)
 
 
 def _bundle_launcher(mani: Optional[Manifest]):
@@ -1695,12 +1720,13 @@ def _wait_ready_log(log_file: Path, proc: subprocess.Popen, probe: str, timeout_
                 time.sleep(0.2)
 
 
-def _serve_and_watch(entry: dict, argv: List[str], env: dict, extra_args: List[str]) -> None:
+def _serve_and_watch(entry: dict, argv: List[str], env: dict, extra_args: List[str], *,
+                     instance: Optional[str] = None) -> None:
     """Start the server in the background and show its boot as a checklist until it is ready."""
     from . import container_cli
     from .boot_progress import BootTracker, diagnose_boot
 
-    repo = entry.get("repo_id")
+    repo = _what(entry, instance)
     try:
         timeout_s = container.ready_timeout_s()
     except container.ContainerError as e:
@@ -1709,16 +1735,16 @@ def _serve_and_watch(entry: dict, argv: List[str], env: dict, extra_args: List[s
     launcher = _bundle_launcher(mani)
     probe = launcher.ready_probe(mani)
     tracker = BootTracker(launcher.boot_phases(mani), probe)
-    install = _install_root(entry)
+    log_file = _serve_file(entry, instance, SERVE_LOG_FILE)
     result = None
     try:
         with console.checklist() as view:
             view.begin(f"starting {repo}")
-            proc = _spawn_logged(entry, argv, env)
+            proc = _spawn_logged(log_file, argv, env)
             view.done("server started", f"pid {proc.pid}" + (
                 f" · chips {env[container.CLAIM_ENV]}" if container.CLAIM_ENV in env else ""))
             view.begin("waiting for the engine", placeholder=True)
-            result = _wait_ready_log(install / SERVE_LOG_FILE, proc, probe, timeout_s,
+            result = _wait_ready_log(log_file, proc, probe, timeout_s,
                                      container_cli._feed(tracker, view))
             if result.ready:
                 if view.active:
@@ -1734,7 +1760,7 @@ def _serve_and_watch(entry: dict, argv: List[str], env: dict, extra_args: List[s
         raise typer.Exit(code=130)
     if not result.ready:
         if result.exited:
-            (install / SERVE_PID_FILE).unlink(missing_ok=True)
+            _serve_file(entry, instance, SERVE_PID_FILE).unlink(missing_ok=True)
         diag = diagnose_boot(tracker.evidence() or result.tail, exited=result.exited, target=repo,
                              extra_args=extra_args, timeout_s=timeout_s, noun="server")
         raise _fail_card(f"serve {repo}", diag)
@@ -1744,20 +1770,26 @@ def _serve_and_watch(entry: dict, argv: List[str], env: dict, extra_args: List[s
         repo, f"http://127.0.0.1:{port}", repo, openai_compatible=launcher.OPENAI_COMPATIBLE))
 
 
-def _logs_self_contained(entry: dict, target: str, *, follow: bool) -> int:
-    """Print a bundle server's log (``serve --detach`` writes it); ``follow`` tails it until it exits."""
+def _logs_self_contained(entry: dict, target: str, *, follow: bool,
+                         instance: Optional[str] = None) -> int:
+    """Print a bundle server's log (``serve`` writes it); ``follow`` tails it until it exits.
+
+    Without ``instance``, the unnamed server's log, else the first named one's."""
     import time
 
-    log_file = _install_root(entry) / SERVE_LOG_FILE
+    if instance is None:
+        instance = next(iter(_bundle_instances(entry)), "")
+    target = _what({**entry, "repo_id": target}, instance)
+    log_file = _serve_file(entry, instance, SERVE_LOG_FILE)
     if not log_file.is_file():
-        if _bundle_server(entry):
+        if _bundle_server(entry, instance):
             raise _err(f"{target} is running in the foreground of the terminal that started it; "
                        "its output is there. Serve it with --detach to keep a log.")
         raise _err(f"{target} has no server log yet. Start it:  tt-model serve {target} --detach")
     try:
         with open(log_file, errors="replace") as f:
             while True:
-                alive = _bundle_server(entry) is not None
+                alive = _bundle_server(entry, instance) is not None
                 if os.fstat(f.fileno()).st_size < f.tell():
                     f.seek(0)  # a new serve truncated the log
                 chunk = f.read()
@@ -1782,13 +1814,22 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _stop_self_contained(entry: dict) -> None:
-    """SIGTERM the server ``serve`` recorded for this install, SIGKILL after the grace period."""
+def _stop_self_contained(entry: dict, instance: Optional[str] = None) -> None:
+    """SIGTERM the server(s) ``serve`` recorded for this install, SIGKILL after the grace period.
+
+    ``instance`` stops one named server; without it, every server of this install."""
+    stopped = [i for i in ([instance] if instance is not None else _bundle_instances(entry))
+               if _stop_one(entry, i)]
+    if not stopped:
+        console.note("nothing running", marker="○")
+
+
+def _stop_one(entry: dict, instance: str) -> bool:
     import signal
     import time
 
     install = _install_root(entry)
-    pid_file = install / SERVE_PID_FILE
+    pid_file = _serve_file(entry, instance, SERVE_PID_FILE)
     try:
         pid = int(pid_file.read_text().strip())
         # Guard against a recycled PID: the server's command line runs from this install.
@@ -1797,9 +1838,9 @@ def _stop_self_contained(entry: dict) -> None:
         ours = False
     if not ours:
         pid_file.unlink(missing_ok=True)
-        console.note("nothing running", marker="○")
-        return
-    with console.step(f"stopping {entry.get('repo_id')} (pid {pid})") as st:
+        return False
+    what = _what(entry, instance)
+    with console.step(f"stopping {what} (pid {pid})") as st:
         os.kill(pid, signal.SIGTERM)
         deadline = time.monotonic() + container.STOP_TIMEOUT_S
         while _pid_alive(pid) and time.monotonic() < deadline:
@@ -1812,14 +1853,15 @@ def _stop_self_contained(entry: dict) -> None:
     if not clean:
         console.note("the server did not exit on SIGTERM and was killed; the chips may need a "
                      "reset before the next serve", marker="⚠", style="warning")
-    console.milestone(f"stopped {entry.get('repo_id')}")
+    console.milestone(f"stopped {what}")
+    return True
 
 
-def _bundle_server(entry: dict) -> Optional[dict]:
-    """The running v5/v6 server ``serve`` recorded for this install, or None."""
+def _bundle_server(entry: dict, instance: Optional[str] = None) -> Optional[dict]:
+    """The running v5/v6 server ``serve`` recorded for this install (and instance), or None."""
     install = _install_root(entry)
     try:
-        pid = int((install / SERVE_PID_FILE).read_text().strip())
+        pid = int(_serve_file(entry, instance, SERVE_PID_FILE).read_text().strip())
         cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
     except (OSError, ValueError):
         return None
@@ -1831,9 +1873,15 @@ def _bundle_server(entry: dict) -> Optional[dict]:
     except OSError:
         env = {}
     return {"name": f"pid {pid}", "repo": entry.get("repo_id", "?"),
-            "profile": env.get("TT_MODEL_PROFILE", "-"), "instance": "",
+            "profile": env.get("TT_MODEL_PROFILE", "-"), "instance": instance or "",
             "chips": env.get("TT_VISIBLE_DEVICES", env.get("TT_METAL_VISIBLE_DEVICES", "")),
             "port": _last_port(cmd), "status": "running", "kind": "bundle"}
+
+
+def _bundle_servers() -> List[dict]:
+    """Every running v5/v6 bundle server on this host, named instances included."""
+    entries = [e for e in localdb.all_entries() if e.get("self_contained")]
+    return [r for e in entries for r in (_bundle_server(e, i) for i in _bundle_instances(e)) if r]
 
 
 def _running_servers() -> List[dict]:
@@ -1848,8 +1896,7 @@ def _running_servers() -> List[dict]:
     rows = [{"name": r["name"], "repo": repo_of.get(r["model"], r["model"]), "profile": r["profile"],
              "instance": r["instance"], "chips": r["devices"], "port": r["port"],
              "status": r["status"], "kind": "container"} for r in container.labelled_containers()]
-    rows += [r for r in (_bundle_server(e) for e in localdb.all_entries()
-                         if e.get("self_contained")) if r]
+    rows += _bundle_servers()
     for r in rows:
         r["url"] = f"http://127.0.0.1:{r['port']}" if r["port"].isdigit() else ""
     return sorted(rows, key=lambda r: (r["repo"], r["profile"], r["instance"]))
@@ -1941,7 +1988,7 @@ def serve(
         "appended to the launch command, where argparse last-wins."
     ),
     name: Optional[str] = typer.Option(
-        None, "--name", help="For a container package: an instance name, so the same package and profile can run more than once (each needs its own chips and port). `stop`, `logs` and `check` take the same --name."
+        None, "--name", help="An instance name, so the same package (and profile) can run more than once, each on its own chips and port. `stop`, `logs` and `check` take the same --name."
     ),
     device_id: Optional[str] = typer.Option(
         None, "--device-id", help="Pin specific chip indices (comma-separated, e.g. '0,1') "
@@ -2057,7 +2104,13 @@ def serve(
         # (20001, 20002, ...) instead of inheriting vLLM's 8000 and failing when it is
         # taken. PREPENDED so a passthrough --port typed after the target still wins
         # under argparse last-wins. --print keeps the deterministic default.
-        chosen = DEFAULT_PORT if print_only else container.pick_free_port(DEFAULT_PORT)
+        chosen = DEFAULT_PORT
+        if not print_only:
+            # A booting bundle server has not bound its port yet: skip the ports they will take.
+            held = {r["port"] for r in _bundle_servers()}
+            chosen = container.pick_free_port(DEFAULT_PORT)
+            while str(chosen) in held:
+                chosen = container.pick_free_port(chosen + 1)
         if chosen != DEFAULT_PORT:
             console.note(f"port {DEFAULT_PORT} is in use; serving on {chosen} instead",
                          marker="•")
@@ -2078,9 +2131,9 @@ def serve(
         elif not local_only and not no_update_check:
             _warn_if_update_available(repo_id, entry)
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
-                              profile=_bundle_profile(entry, repo_id, profile=profile,
-                                                      device_id=device_id, name=name),
-                              detach=detach, foreground=foreground, device_id=device_id)
+                              profile=_bundle_profile(entry, repo_id, profile=profile),
+                              detach=detach, foreground=foreground, device_id=device_id,
+                              instance=name)
         return
 
     if local_only:
@@ -2107,9 +2160,9 @@ def serve(
     entry = localdb.get(repo_id)
     if entry and entry.get("self_contained"):
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
-                              profile=_bundle_profile(entry, repo_id, profile=profile,
-                                                      device_id=device_id, name=name),
-                              detach=detach, foreground=foreground, device_id=device_id)
+                              profile=_bundle_profile(entry, repo_id, profile=profile),
+                              detach=detach, foreground=foreground, device_id=device_id,
+                              instance=name)
 
 
 # ---------------------------------------------------------------------------- check
@@ -2343,7 +2396,8 @@ def _check_health(base: str, served: List[str], model_id: str, caps: probe.Capab
 
 def _instance_base_url(instance: str) -> str:
     """``http://127.0.0.1:<port>`` of the running instance named ``instance``."""
-    rows = container.labelled_containers(instance=instance)
+    rows = container.labelled_containers(instance=instance) + [
+        r for r in _bundle_servers() if r["instance"] == instance]
     if not rows:
         raise _err(f"No running instance named {instance!r}. Start one with "
                    f"`tt-model serve <id> --name {instance}`.")
@@ -3102,7 +3156,7 @@ def stop(
 
     entry = localdb.get(target)
     if entry and entry.get("self_contained"):
-        _stop_self_contained(entry)
+        _stop_self_contained(entry, name)
         return
 
     try:
@@ -3125,7 +3179,7 @@ def logs(
 
     entry = localdb.get(target)
     if entry and entry.get("self_contained"):
-        code = _logs_self_contained(entry, target, follow=follow)
+        code = _logs_self_contained(entry, target, follow=follow, instance=name)
         if code:
             raise typer.Exit(code=code)
         return
