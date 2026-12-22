@@ -111,7 +111,12 @@ this order. The order matters:
 `run.sh` wires the engine env (`LD_PRELOAD` of `_ttnncpp.so`, `TT_METAL_HOME` at the installed
 `ttnn`, `EXTRA_MODELS_DIR`, caches under the folder, HF weights in the shared HF cache) and
 launches vLLM with `PYTHONPATH=$HERE` so `model.py` imports. `tt-model pull` and `serve` route a thin bundle through
-the generated `install.sh` and `run.sh`.
+the generated `install.sh` and `run.sh`. Before running `run.sh`, `serve` prefetches the pinned
+weights and auxiliary weights into the HF cache `run.sh` reads (`$HF_HUB_CACHE`, else
+`$HF_HOME/hub`, else the shared `~/.cache/huggingface/hub`; `<install>/.hf/hub` for a bundle
+published before the shared cache), with the same progress and gated/full-disk/offline handling
+as a v5.1 container serve. `--no-weights` skips the prefetch, `--local-only` only checks the cache,
+and `--print` does neither.
 
 > **Why vLLM is built at install rather than pinned:** the plugin runs against a vLLM compiled for an *empty* device
 > target so it can inject the `tt` platform out-of-tree. The PyPI `vllm` wheel is CUDA-built and

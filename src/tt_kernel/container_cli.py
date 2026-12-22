@@ -15,6 +15,7 @@ looks like the rest of the tool. The modules underneath (``build``, ``container`
 
 from __future__ import annotations
 
+import contextvars
 import errno
 import re
 import shlex
@@ -386,7 +387,7 @@ def pull_container(repo_id: str, revision: Optional[str], manifest: Manifest, *,
     console.note(f"next:  tt-model serve {repo_id}", marker="→")
 
 
-def _weights_download_failed(ref, exc: BaseException) -> None:
+def _weights_download_failed(ref, exc: BaseException, *, bundle: bool = False) -> None:
     """Explain a failed weights fetch, without failing the pull.
 
     Staying non-fatal is correct: the image is already loaded, the HF cache is bind-mounted,
@@ -419,8 +420,10 @@ def _weights_download_failed(ref, exc: BaseException) -> None:
         console.note(f"weights {getattr(ref, 'repo_id', '?')} not downloaded "
                      f"({type(exc).__name__})", marker="⚠", style="warning")
     console.note(
-        "the image is loaded, so the model will try to fetch them itself at first boot "
-        "(slower, inside the container, and no progress is shown here)",
+        ("the bundle is installed, so the model will try to fetch them itself at first boot "
+         "(slower, and no progress is shown here)") if bundle else
+        ("the image is loaded, so the model will try to fetch them itself at first boot "
+         "(slower, inside the container, and no progress is shown here)"),
     )
 
 
@@ -435,6 +438,25 @@ def _is_out_of_space(exc: BaseException) -> bool:
         e = e.__cause__ or e.__context__
         seen += 1
     return False
+
+
+# The hub cache a v5/v6 bundle's run.sh reads, when ensure_weights runs for one (else the default).
+_HUB_CACHE: "contextvars.ContextVar[Optional[Path]]" = contextvars.ContextVar("hub_cache", default=None)
+
+
+def _hub_cache() -> Path:
+    return _HUB_CACHE.get() or container.hub_cache()
+
+
+def _cache_kw() -> dict:
+    """``cache_dir`` for snapshot_download, only when a bundle's cache overrides the default."""
+    override = _HUB_CACHE.get()
+    return {"cache_dir": str(override)} if override is not None else {}
+
+
+def _fetch_cmd(target: str, bundle: bool) -> str:
+    """The command that fetches the weights first: serve itself for a bundle, pull otherwise."""
+    return f"tt-model serve {target}" if bundle else f"tt-model pull {target} --with-weights"
 
 
 def _download_weights(ref, *, tqdm_class=None) -> Path:
@@ -453,6 +475,7 @@ def _download_weights(ref, *, tqdm_class=None) -> Path:
         allow_patterns=ref.allow_patterns,
         ignore_patterns=ref.ignore_patterns,
         **extra,
+        **_cache_kw(),
     ))
 
 
@@ -498,6 +521,7 @@ def _cached_locally(ref) -> Optional[Path]:
             allow_patterns=ref.allow_patterns,
             ignore_patterns=ref.ignore_patterns,
             local_files_only=True,
+            **_cache_kw(),
         ))
     except Exception:  # noqa: BLE001 — absent, or unresolvable offline
         return None
@@ -516,7 +540,7 @@ def has_partial_download(ref) -> bool:
     that is wrong for some layout. ``snapshot_download`` has the real list, so on the paths
     where we are allowed to call it we resume unconditionally and let it decide.
     """
-    d = container.hub_cache() / f"models--{ref.repo_id.replace('/', '--')}" / "blobs"
+    d = _hub_cache() / f"models--{ref.repo_id.replace('/', '--')}" / "blobs"
     try:
         return any(d.glob("*.incomplete"))
     except OSError:
@@ -576,7 +600,7 @@ def _bytes_on_disk(ref) -> int:
     - any in-flight ``blobs/*.incomplete`` — bytes already fetched for a resumable download,
       not yet linked into a snapshot.
     """
-    repo_dir = container.hub_cache() / f"models--{ref.repo_id.replace('/', '--')}"
+    repo_dir = _hub_cache() / f"models--{ref.repo_id.replace('/', '--')}"
     total = 0
     seen: set = set()
     snap = _pinned_snapshot_dir(repo_dir, ref.revision)
@@ -670,7 +694,7 @@ def _space_preflight(ref) -> None:
     if not total:
         return
     need = total - _bytes_on_disk(ref)
-    cache = container.hub_cache()
+    cache = _hub_cache()
     try:
         free = shutil.disk_usage(cache if cache.exists() else cache.parent).free
     except OSError:
@@ -685,7 +709,7 @@ def _space_preflight(ref) -> None:
     )
 
 
-def _weights_notice(ref, target: Optional[str]) -> None:
+def _weights_notice(ref, target: Optional[str], *, bundle: bool = False) -> None:
     """Say so when serve is about to boot without the weights on the host.
 
     The in-container fetch is a supported path — the HF cache is bind-mounted, so the bytes
@@ -701,21 +725,21 @@ def _weights_notice(ref, target: Optional[str]) -> None:
     is what stops them deleting it.
     """
     at = f"@{ref.revision[:8]}" if ref.revision else ""
+    where = "itself" if bundle else "inside the container"
     if has_partial_download(ref):
         head = (f"weights {ref.repo_id}{at}: a download was interrupted — "
                 f"{_gb(_bytes_on_disk(ref))} is on disk and resumable; the model will fetch "
-                f"the rest inside the container at first load (slower, and no progress is "
-                f"shown here)")
+                f"the rest {where} at first load (slower, and no progress is shown here)")
         verb = "to resume it first instead"
     else:
         head = (f"weights {ref.repo_id}{at} are not in your local HF cache; the model will "
-                f"download them inside the container at first load (slower, and no progress "
-                f"is shown here)")
+                f"download them {where} at first load (slower, and no progress is shown here)")
         verb = "to fetch them first instead"
     rev = f" --revision {ref.revision}" if ref.revision else ""
     hints = []
     if target:
-        hints.append(f"{verb}:  tt-model pull {target} --with-weights")
+        again = "   # without --no-weights or --local-only" if bundle else ""
+        hints.append(f"{verb}:  {_fetch_cmd(target, bundle)}{again}")
     hints.append(f"or directly:  hf download {ref.repo_id}{rev}")
     console.note(head, marker="⚠", style="warning")
     for h in hints:
@@ -738,7 +762,7 @@ def _weights_incomplete_error(ref, target: Optional[str], pinned_env: str, *,
     """
     at = f"@{ref.revision[:8]}" if ref.revision else ""
     rev = f" --revision {ref.revision}" if ref.revision else ""
-    cache = container.hub_cache()
+    cache = _hub_cache()
     partial = has_partial_download(ref)
     if partial:
         cause = "weights download is incomplete"
@@ -774,7 +798,8 @@ def _weights_incomplete_error(ref, target: Optional[str], pinned_env: str, *,
 
 def ensure_weights(manifest: Manifest, target: Optional[str], *,
                    local_only: bool = False, no_weights: bool = False,
-                   profile=None) -> None:
+                   profile=None, cache_dir: Optional[Path] = None,
+                   bundle: bool = False) -> None:
     """Put the pinned weights on the host before the container starts, or explain why not.
 
     Resumes unconditionally rather than deciding for itself whether the cache is complete.
@@ -800,10 +825,23 @@ def ensure_weights(manifest: Manifest, target: Optional[str], *,
     that this function cannot fix -- the network is forbidden, or the fetch just failed -- is
     a refusal (``_weights_incomplete_error``) rather than the advisory note. ``no_weights`` is
     the escape hatch: the user has said they know better, so it stays a note.
+
+    ``cache_dir`` and ``bundle`` are for a v5/v6 bundle's serve: fetch into the hub cache its
+    ``run.sh`` reads (``runtime.serve_hub_cache``), and word the advice for a bundle.
     """
     refs = manifest.weight_refs
     if not refs:
         return
+    token = _HUB_CACHE.set(cache_dir)
+    try:
+        _ensure_refs(refs, target, local_only=local_only, no_weights=no_weights,
+                     profile=profile, bundle=bundle)
+    finally:
+        _HUB_CACHE.reset(token)
+
+
+def _ensure_refs(refs, target: Optional[str], *, local_only: bool, no_weights: bool,
+                 profile, bundle: bool) -> None:
     for ref in refs:
         at = f"@{ref.revision[:8]}" if ref.revision else ""
         pinned = _pinned_weights_env(ref, profile) if profile is not None else None
@@ -815,7 +853,7 @@ def ensure_weights(manifest: Manifest, target: Optional[str], *,
             if cached is None or has_partial_download(ref):
                 if pinned and not no_weights:
                     raise _weights_incomplete_error(ref, target, pinned)
-                _weights_notice(ref, target)
+                _weights_notice(ref, target, bundle=bundle)
             else:
                 _ensure_default_ref(cached)
                 console.note(f"weights {ref.repo_id}{at} already on host", marker="•")
@@ -838,11 +876,11 @@ def ensure_weights(manifest: Manifest, target: Optional[str], *,
                 _ensure_default_ref(snapshot)
                 st.detail(str(snapshot))
         except Exception as e:  # noqa: BLE001
-            _weights_failed(ref, e, target, pinned=pinned)
+            _weights_failed(ref, e, target, pinned=pinned, bundle=bundle)
 
 
 def _weights_failed(ref, exc: BaseException, target: Optional[str], *,
-                    pinned: Optional[str] = None) -> None:
+                    pinned: Optional[str] = None, bundle: bool = False) -> None:
     """What a failed weights fetch means. Raises for a full disk, and for a pinned path.
 
     Everything else stays non-fatal, as it always has on the pull path: the image is loaded
@@ -862,7 +900,7 @@ def _weights_failed(ref, exc: BaseException, target: Optional[str], *,
     if not _is_out_of_space(exc):
         if pinned and (_cached_locally(ref) is None or has_partial_download(ref)):
             raise _weights_incomplete_error(ref, target, pinned, fetch_error=exc) from exc
-        _weights_download_failed(ref, exc)
+        _weights_download_failed(ref, exc, bundle=bundle)
         # Falling back to the cache is only safe if the cache is whole, and here we cannot
         # ask the Hub which files that would mean. Half-fetched blobs are the one local
         # signal that needs no guessing, so when they are present say plainly that the boot
@@ -874,11 +912,11 @@ def _weights_failed(ref, exc: BaseException, target: Optional[str], *,
                 marker="⚠", style="warning",
             )
         return
-    retry = f"tt-model pull {target} --with-weights" if target else "the same command"
+    retry = _fetch_cmd(target, bundle) if target else "the same command"
     raise ContainerCliError(
         f"ran out of disk space downloading the weights {ref.repo_id}. The partial download "
         f"is still in the HF cache and will resume.\n"
-        f"  → free up space on {container.hub_cache()}, then:  {retry}"
+        f"  → free up space on {_hub_cache()}, then:  {retry}"
     ) from exc
 
 
