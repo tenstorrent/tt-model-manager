@@ -49,6 +49,7 @@ from .manifest import (
     WeightsRef,
     WheelArtifact,
     check_thin_profiles,
+    check_thin_command,
 )
 
 # Where the shipped wheels and the embedded metal tree live inside the bundle.
@@ -821,9 +822,12 @@ def render_run_sh(manifest: Manifest) -> str:
     weights = manifest.weights.repo_id if manifest.weights else ""
     mesh_device = (manifest.mesh.topology if manifest.mesh and manifest.mesh.topology else "") or ""
     author_env = dict(manifest.env or {})
+    # http-server is a non-vLLM kind too (is_dit_kind), but it runs the author's own argv, which
+    # takes the bundle's and each profile's extra_args as the container kind's serve.args do.
+    is_http_kind = manifest.deps is not None and manifest.deps.kind == "http-server"
     # Serve profiles: run.sh's profile switch sets the chips, mesh, env and launch args per profile,
     # so the rest of the script renders once from the bundle without those values.
-    profile_switch = _render_profile_switch(manifest, launch_args=not is_dit_kind)
+    profile_switch = _render_profile_switch(manifest, launch_args=not is_dit_kind or is_http_kind)
     if profile_switch:
         res = manifest.resources
         manifest = manifest.model_copy(update={
@@ -981,7 +985,10 @@ export MODEL_WEIGHTS_DIR="$resolved_hf_model"
     # concept) launches vLLM's OpenAI server as before. Any other v6 thin kind has no tokens/KV-
     # cache/continuous batching to hand vLLM, so it serves `deps.app` directly with uvicorn instead
     # — matching what the same-named v5.1 CONTAINER kind's TtDitServerLauncher.serve_argv() does.
-    if is_dit_kind:
+    if is_http_kind:
+        cmd_line = _render_http_server_cmd(manifest, [str(a) for a in res.extra_args]
+                                           if res and res.extra_args else [])
+    elif is_dit_kind:
         # deps.app is author-controlled and ends up inside a bash array literal below — quote it
         # as a shell word (not just wrapped in "..."; double quotes don't stop $()/backtick command
         # substitution or embedded-quote breakout) rather than interpolating it raw.
@@ -1058,6 +1065,40 @@ if [ "${{TT_MODEL_PRINT:-0}}" = "1" ]; then
 fi
 {weight_prefetch}exec "${{CMD[@]}}"
 """
+
+
+def _render_http_server_cmd(manifest: Manifest, extra_args: List[str]) -> str:
+    """run.sh's CMD for an http-server kind: ``deps.command`` run from the bundle folder.
+
+    ``--port N`` in run.sh's args (what ``tt-model serve`` passes) fills ``{port}`` rather than
+    reaching the command, which may not take one; every other arg follows the command, after
+    ``extra_args``. ``{host}`` is 0.0.0.0, as for the other kinds. ``python`` is the venv's.
+    """
+    command = manifest.deps.command
+    if not command:
+        raise ValueError("render_run_sh: kind='http-server' requires deps.command, got None/empty.")
+    check_thin_command(command)
+    values = {"{host}": "0.0.0.0", "{port}": '"$PORT"'}
+    words = []
+    for arg in command:
+        # Each author-controlled piece is its own shell word; only the placeholders expand.
+        parts = re.split(r"(\{host\}|\{port\})", arg)
+        words.append("".join(values.get(p) or shlex.quote(p) for p in parts if p))
+    words += [shlex.quote(a) for a in extra_args]
+    return (
+        'PORT="${PORT:-8000}"\n'
+        "_TT_ARGS=()\n"
+        'while [ "$#" -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    --port) PORT="${2:?run.sh: --port needs a value}"; shift 2 ;;\n'
+        '    --port=*) PORT="${1#--port=}"; shift ;;\n'
+        '    *) _TT_ARGS+=("$1"); shift ;;\n'
+        "  esac\n"
+        "done\n"
+        'cd "$HERE"\n'
+        'export PATH="$VENV/bin:$PATH"\n'
+        f'CMD=({" ".join(words)} ${{_TT_ARGS[@]+"${{_TT_ARGS[@]}}"}})'
+    )
 
 
 _P150_MGD_LINES = """
@@ -1326,6 +1367,36 @@ pillow
 """
 
 
+def check_thin_command_ships(command: List[str], *, model_py: Path,
+                             extra_code: Optional[Path]) -> None:
+    """Raise ValueError when an http-server command runs a .py/.sh the bundle will not ship."""
+    prefix = f"{EXTRA_CODE_DIR}/"
+    for arg in command:
+        if not arg.endswith((".py", ".sh")) or " " in arg:
+            continue
+        if arg == Path(model_py).name or (
+            extra_code is not None and arg.startswith(prefix) and ".." not in Path(arg).parts
+            and (Path(extra_code) / arg[len(prefix):]).is_file()
+        ):
+            continue
+        raise ValueError(
+            f"the command runs {arg!r}, which the bundle does not ship. It runs from the bundle "
+            f"folder: name the runner ({Path(model_py).name!r}) or a file under {prefix} "
+            "(from extra_code).")
+
+
+# Template for a kind="http-server" thin bundle with no author-supplied --requirements.
+_THIN_HTTP_REQUIREMENTS_TEMPLATE = """\
+# v6 thin bundle, kind="http-server" — per-model venv dependency pins (see issue #29).
+# SFPI + firmware are EXTERNAL box deps (installer-managed) and are NOT listed here.
+#
+ttnn>=0.77                 # engine (from PyPI; bundles the tt-metal runtime)
+#
+# No vLLM step and no default HTTP stack for this kind: run.sh runs your own server command.
+# <your-server-deps>==<Z>  # whatever the server needs (transformers, safetensors, ...)
+"""
+
+
 def _merge_default_packages(requirements_text: str, defaults: tuple) -> str:
     """Appends any package in ``defaults`` not already named in ``requirements_text`` (matched by
     NAME, not full spec, so an author's own version pin still wins) — the same filtering
@@ -1383,6 +1454,7 @@ def stage_thin_package(
     kind: str = "vllm",
     vllm_metadata: Optional[dict] = None,
     app: Optional[str] = None,
+    command: Optional[List[str]] = None,
     requirements: Optional[Path] = None,
     constraints: Optional[Path] = None,
     plugin_wheel: Optional[Path] = None,
@@ -1436,6 +1508,12 @@ def stage_thin_package(
     author-supplied version of one of them wins, a missing one is appended.
 
     ``pipeline_tag`` (the Hub task) is recorded in ``deps.card``; omitted, it is the kind's default.
+
+    ``kind="http-server"`` packages a model that brings its own HTTP server, as the same-named
+    container kind does (``launchers.HttpServerLauncher``): ``command`` (REQUIRED for this kind)
+    is the argv ``run.sh`` runs from the bundle folder, with ``{host}``/``{port}`` filled at serve;
+    every ``.py``/``.sh`` it names must ship in the bundle. No vLLM, no ``app``, no default HTTP
+    stack in ``requirements.txt``, and no default task.
     """
     if kind not in THIN_KINDS:
         raise ValueError(f'kind={kind!r} is not supported; use one of {THIN_KINDS}.')
@@ -1445,7 +1523,7 @@ def stage_thin_package(
             raise ValueError('kind="vllm" requires vllm_metadata (main_class + arch).')
         if app is not None:
             raise ValueError('app is only used by non-vllm kinds; kind="vllm" does not take one.')
-    else:
+    elif kind == "tt-dit-server":
         if app is None:
             raise ValueError(f'kind={kind!r} requires app ("module:attribute" ASGI target).')
         if ":" not in app:
@@ -1457,6 +1535,16 @@ def stage_thin_package(
             raise ValueError(f'kind={kind!r} serves no vLLM; do not pass vllm_metadata.')
         if with_vllm:
             raise ValueError(f'kind={kind!r} serves no vLLM; pass with_vllm=False.')
+    else:
+        check_thin_command(command or [])
+        check_thin_command_ships(command, model_py=model_py, extra_code=extra_code)
+        if app is not None:
+            raise ValueError(f'kind={kind!r} runs its command, not an ASGI app; do not pass app.')
+        if vllm_metadata is not None or with_vllm:
+            raise ValueError(f'kind={kind!r} serves no vLLM; pass with_vllm=False and no '
+                             'vllm_metadata.')
+    if command is not None and kind != "http-server":
+        raise ValueError(f'command is only used by kind="http-server", not kind={kind!r}.')
 
     staged.mkdir(parents=True, exist_ok=True)
 
@@ -1506,6 +1594,12 @@ def stage_thin_package(
             shutil.copy2(requirements, staged / REQUIREMENTS)
         else:
             (staged / REQUIREMENTS).write_text(_THIN_REQUIREMENTS_TEMPLATE)
+    elif kind == "http-server":
+        # The server's own stack: no engine and no default HTTP packages, as the container kind.
+        if requirements is not None:
+            shutil.copy2(requirements, staged / REQUIREMENTS)
+        else:
+            (staged / REQUIREMENTS).write_text(_THIN_HTTP_REQUIREMENTS_TEMPLATE)
     else:
         from .launchers import TtDitServerLauncher
 
@@ -1608,6 +1702,7 @@ def stage_thin_package(
         kind=kind,
         app=app,
         card=CardSpec(pipeline_tag=task) if task else None,
+        command=list(command) if command is not None else None,
     )
     manifest = Manifest(
         schema_version="6",
@@ -1660,5 +1755,6 @@ __all__ = [
     "stage_package",
     "stage_thin_package",
     "pinned_ttnn_version",
+    "check_thin_command_ships",
     "StagingError",
 ]

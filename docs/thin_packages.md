@@ -169,7 +169,8 @@ tt-model package-thin ... --device-count 2 --mesh 1x2 --env FLUX3_MESH=1x2 \
 
 `package-thin` refuses duplicate names, a default that is not a profile, and a mesh that does not
 match the profile's chip count (including a mesh the profile inherits). A `tt-dit-server` profile
-cannot set `extra_args`, because that kind passes none to its app.
+cannot set `extra_args`, because that kind passes none to its app. An `http-server` profile's
+`extra_args` follow its command, as a container profile's `serve.args` do.
 
 At serve time `run.sh` reads `TT_MODEL_PROFILE` (default: the default profile), applies that
 profile's chips, mesh, env and args, and exports `TT_MODEL_PROFILE` so `tt-model ps` can show it.
@@ -191,6 +192,30 @@ CONTAINER schema already scopes its own `kind` inside its own schema-specific bl
 - `"vllm"`: `run.sh` launches vLLM's OpenAI server; `vllm_metadata.json` / `EXTRA_MODELS_DIR`
   registers `Manifest.entrypoint` (arch and `module:Class`) with the plugin. Needs `deps.vllm` (the
   empty-target vLLM build step) and `Manifest.entrypoint`.
+- `"http-server"`: for a model that brings its own HTTP server (its own threading model and launch
+  recipe, neither a vLLM arrangement nor an ASGI app), mirroring the same-named v5.1 CONTAINER kind
+  (`launchers.HttpServerLauncher`). `deps.command` is the launch argv, set with
+  `package-thin --command '<command>'` and recorded verbatim. `run.sh` runs it from the bundle
+  folder with the venv's `bin/` first on `PATH`, so `python` is the bundle's interpreter and a
+  relative path names a shipped file: the runner (`--model-py`) or a file under `extra_code/`.
+  `package-thin` refuses a `.py`/`.sh` in the command that the bundle does not ship.
+  - `{port}` is required. `run.sh` fills it from the `--port N` that `tt-model serve` passes (else
+    `$PORT`, else 8000) instead of appending `--port` to a command that may not accept it.
+    `{host}` becomes `0.0.0.0`. A placeholder can sit inside an argument (`--bind={host}:{port}`).
+  - The bundle's `--extra-arg` tokens (or the serve profile's `extra_args`) follow the command,
+    then every other argument passed to `run.sh`.
+  - There is no vLLM step, no `--app`, and no default HTTP stack in `requirements.txt`: list what
+    the server needs in `--requirements`. The vLLM-only flags (`--max-num-seqs`, `--tool-parser`,
+    ...) do not apply.
+  - There is no readiness line to configure: `tt-model serve` runs `run.sh` in the foreground, as
+    for every thin kind, so the container kind's `ready_line` has no v6 equivalent.
+
+  ```bash
+  tt-model package-thin --kind http-server --model-py server.py \
+      --command 'python server.py --host {host} --port {port}' \
+      --requirements requirements.txt --weights org/weights --pipeline-tag text-to-speech \
+      --arch blackhole --out staged
+  ```
 - `"tt-dit-server"`: for a model with no tokens, key-value (KV) cache, or continuous batching
   (diffusion, vision-language-action, and similar), where vLLM has nothing to do. `run.sh` serves
   `deps.app` (a `"module:attribute"` Asynchronous Server Gateway Interface (ASGI) target) directly
@@ -241,6 +266,8 @@ tt-model package-thin me/moss-image --kind tt-dit-server --app moss_image_app:ap
   default (its API is the author's own), so `package-thin` warns that no task was recorded.
 - The value must look like a Hub task id (lowercase words joined by hyphens); it is not checked
   against a fixed list, since the Hub adds tasks.
+- An `http-server` bundle has no default task either, for the same reason as `tt-dit-server`:
+  pass `--pipeline-tag`.
 - A bundle published before this field existed has no `deps.card`; readers treat that as
   "unknown", never as "no task".
 
