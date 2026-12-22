@@ -511,6 +511,32 @@ def _load_thin_profiles(path: str) -> List[ThinProfile]:
     return out
 
 
+def _warn_thin_card_gaps(manifest: Manifest, card: Optional[CardSpec],
+                         *, from_file: Optional[str]) -> None:
+    """`package-thin`'s card lint: the warnings `package --container` prints, said before a push."""
+    from .container_cli import card_gap_warning, card_performance_warning
+    from .container_manifest import (
+        REQUIRED_CARD_SECTIONS,
+        card_performance_gaps,
+        card_publish_gaps,
+        card_retired_notes,
+    )
+
+    # No card at all is a gap here, as it is on `push`: this directory is what gets pushed.
+    gaps = card_publish_gaps(manifest.card) if manifest.card else list(REQUIRED_CARD_SECTIONS)
+    for warning in (card_gap_warning(gaps),
+                    card_performance_warning(card_performance_gaps(manifest.card,
+                                                                   manifest.deps.kind))):
+        if warning:
+            console.note(warning, marker="!", style="warning")
+    if gaps and not from_file:
+        console.note("write the sections in a YAML file and pass it with --card <file>",
+                     marker="→")
+    for note in card_retired_notes(card):
+        console.note(f"{note} — update {Path(from_file).name} before these keys are removed",
+                     marker="!", style="warning")
+
+
 def _load_thin_card(path: str) -> CardSpec:
     """Read ``package-thin --card``: a YAML (or JSON) mapping of model-card sections.
 
@@ -1136,6 +1162,7 @@ def package_thin(
         console.note(f"no task recorded: --kind {kind} has no default; pass --pipeline-tag "
                      "(e.g. text-to-image) so the Hub and tools know what the model does.",
                      marker="!", style="warning")
+    _warn_thin_card_gaps(manifest, card, from_file=card_file)
     if manifest.thin_profiles:
         default_name = manifest.default_thin_profile()
         console.note("serve profiles: " + ", ".join(
