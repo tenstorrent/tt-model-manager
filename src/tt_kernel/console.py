@@ -1021,7 +1021,7 @@ def terminal_width():
 
 
 # ── the machine-readable carve-out ───────────────────────────────────────────
-def raw(text=""):
+def raw(text="", end="\n"):
     """Print text that a machine will consume, bypassing Rich entirely.
 
     `serve --print` emits a shell-pasteable `KEY=V ... argv` line and `search --json`
@@ -1031,8 +1031,9 @@ def raw(text=""):
     not parseable. So these go to stdout untouched, at any COLUMNS.
 
     Never use this for human-facing status; that belongs to step()/note()/cards.
+    ``end=""`` passes a served process's own output through as-is (`tt-model logs`).
     """
-    print(text)
+    print(text, end=end, flush=not end)
 
 
 def set_no_color(value=True):

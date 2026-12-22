@@ -1468,6 +1468,10 @@ def _refresh_self_contained(
 
 # serve writes the server's PID here (inside the install folder) so `tt-model stop` can find it.
 SERVE_PID_FILE = ".serve.pid"
+# A detached server's output, beside its PID file; `tt-model logs` reads it.
+SERVE_LOG_FILE = ".serve.log"
+# How long `serve --detach` watches run.sh before returning, to report one that dies at once.
+DETACH_GRACE_S = 2.0
 
 
 def _install_root(entry: dict) -> Path:
@@ -1509,12 +1513,13 @@ def _bundle_profile(entry: dict, repo_id: str, *, profile: Optional[str],
 
 
 def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional[List[str]] = None,
-                          profile: Optional[str] = None) -> None:
+                          profile: Optional[str] = None, detach: bool = False) -> None:
     """Serve a v5 self-contained bundle by running its own ``run.sh`` in its own venv.
 
     ``run.sh`` wires the engine env (LD_PRELOAD of _ttnncpp.so, TT_METAL_HOME, EXTRA_MODELS_DIR,
     fabric-off) and launches the OpenAI server from the bundle's venv — no host stack involved.
     ``profile`` picks one of a v6 bundle's serve profiles (run.sh reads ``TT_MODEL_PROFILE``).
+    ``detach`` starts it in its own session with its output in ``SERVE_LOG_FILE`` and returns.
     """
     run_script = entry.get("run_script")
     if not run_script or not Path(run_script).is_file():
@@ -1530,15 +1535,90 @@ def _serve_self_contained(entry: dict, *, print_only: bool, extra_args: Optional
         # resolved command + env instead of the bare `bash run.sh` line.
         subprocess.run(argv, env={**env, "TT_MODEL_PRINT": "1"})
         return
+    running = _bundle_server(entry)
+    if running:
+        repo = entry.get("repo_id")
+        raise _err(f"{repo} is already being served ({running['name']}). "
+                   f"Stop it first:  tt-model stop {repo}")
     # run.sh execs the server, so the PID bash writes here is the server's own.
     pid_file = _install_root(entry) / SERVE_PID_FILE
     argv = ["bash", "-c", 'echo $$ > "$0" && exec "$@"', str(pid_file), *argv]
+    if detach:
+        _start_detached(entry, argv, env, extra_args or [])
+        return
     try:
         raise typer.Exit(code=subprocess.run(argv, env=env).returncode)
     except KeyboardInterrupt:
         raise typer.Exit(code=130)
     finally:
         pid_file.unlink(missing_ok=True)
+
+
+def _last_port(argv: List[str]) -> str:
+    """The value of the last ``--port`` in ``argv`` (argparse last-wins), or ""."""
+    port = ""
+    for i, a in enumerate(argv):
+        if a == "--port" and i + 1 < len(argv):
+            port = argv[i + 1]
+        elif a.startswith("--port="):
+            port = a.split("=", 1)[1]
+    return port
+
+
+def _start_detached(entry: dict, argv: List[str], env: dict, extra_args: List[str]) -> None:
+    """Start ``argv`` in its own session, output to the install's log, and return once it runs."""
+    import time
+
+    repo = entry.get("repo_id")
+    install = _install_root(entry)
+    log_file = install / SERVE_LOG_FILE
+    with open(log_file, "wb") as log:
+        proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+    deadline = time.monotonic() + DETACH_GRACE_S
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if proc.returncode is not None:
+        (install / SERVE_PID_FILE).unlink(missing_ok=True)
+        tail = log_file.read_text(errors="replace").splitlines()[-20:]
+        raise _err("\n".join([f"{repo} exited at once (exit code {proc.returncode}):", *tail,
+                               f"Full log: {log_file}"]))
+    console.milestone(f"started {repo} in the background (pid {proc.pid})")
+    port = _last_port(extra_args)
+    if port:
+        console.note(f"endpoint (once ready):  http://127.0.0.1:{port}", marker="→", wrap=False)
+    console.note(f"follow the boot:        tt-model logs {repo} -f", marker="→", wrap=False)
+    console.note(f"stop it:                tt-model stop {repo}", marker="→", wrap=False)
+
+
+def _logs_self_contained(entry: dict, target: str, *, follow: bool) -> int:
+    """Print a bundle server's log (``serve --detach`` writes it); ``follow`` tails it until it exits."""
+    import time
+
+    log_file = _install_root(entry) / SERVE_LOG_FILE
+    if not log_file.is_file():
+        if _bundle_server(entry):
+            raise _err(f"{target} is running in the foreground of the terminal that started it; "
+                       "its output is there. Serve it with --detach to keep a log.")
+        raise _err(f"{target} has no server log yet. Start it:  tt-model serve {target} --detach")
+    try:
+        with open(log_file, errors="replace") as f:
+            while True:
+                alive = _bundle_server(entry) is not None
+                if os.fstat(f.fileno()).st_size < f.tell():
+                    f.seek(0)  # a new serve truncated the log
+                chunk = f.read()
+                if chunk:
+                    console.raw(chunk, end="")
+                    continue
+                if not (follow and alive):
+                    break
+                time.sleep(0.5)
+    except KeyboardInterrupt:
+        return 130
+    if not alive:
+        console.note(f"{target} is not running; that is the output of its last run", marker="○")
+    return 0
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1592,7 +1672,6 @@ def _bundle_server(entry: dict) -> Optional[dict]:
         return None
     if str(install) not in " ".join(cmd) or not _pid_alive(pid):
         return None
-    ports = [cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a == "--port"]
     try:
         env = dict(kv.split("=", 1) for kv in
                    Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0") if "=" in kv)
@@ -1601,7 +1680,7 @@ def _bundle_server(entry: dict) -> Optional[dict]:
     return {"name": f"pid {pid}", "repo": entry.get("repo_id", "?"),
             "profile": env.get("TT_MODEL_PROFILE", "-"), "instance": "",
             "chips": env.get("TT_VISIBLE_DEVICES", env.get("TT_METAL_VISIBLE_DEVICES", "")),
-            "port": ports[-1] if ports else "", "status": "running", "kind": "bundle"}
+            "port": _last_port(cmd), "status": "running", "kind": "bundle"}
 
 
 def _running_servers() -> List[dict]:
@@ -1682,8 +1761,9 @@ def serve(
         "A bundle without profiles has one launch config, so it is ignored there, with a note."
     ),
     detach: bool = typer.Option(
-        False, "--detach", help="For a container package: start the container and return "
-        "at once instead of watching the boot until the server is ready."
+        False, "--detach", help="Start the server in the background and return at once. "
+        "A container package otherwise watches the boot until the server is ready; a v5/v6 "
+        "bundle otherwise runs in the foreground. Follow the output with `tt-model logs <id> -f`."
     ),
     follow: bool = typer.Option(False, "--follow", hidden=True,
                                 help="Deprecated: watching the boot is the default now."),
@@ -1839,7 +1919,8 @@ def serve(
             _warn_if_update_available(repo_id, entry)
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
                               profile=_bundle_profile(entry, repo_id, profile=profile,
-                                                      device_id=device_id, name=name))
+                                                      device_id=device_id, name=name),
+                              detach=detach)
         return
 
     if local_only:
@@ -1867,7 +1948,8 @@ def serve(
     if entry and entry.get("self_contained"):
         _serve_self_contained(entry, print_only=print_only, extra_args=extra_args,
                               profile=_bundle_profile(entry, repo_id, profile=profile,
-                                                      device_id=device_id, name=name))
+                                                      device_id=device_id, name=name),
+                              detach=detach)
 
 
 # ---------------------------------------------------------------------------- check
@@ -2872,14 +2954,21 @@ def stop(
 
 @app.command(rich_help_panel="Run a model")
 def logs(
-    target: str = typer.Argument(..., help="Container package: org/name, or a manifest path."),
+    target: str = typer.Argument(..., help="Package or bundle: org/name, or a manifest path."),
     follow: bool = typer.Option(False, "--follow", "-f", help="Stream new output."),
     profile: Optional[str] = typer.Option(None, "--profile", help="Logs for this profile."),
     name: Optional[str] = typer.Option(None, "--name", help="Logs for this instance "
                                        "(see `serve --name`)."),
 ) -> None:
-    """Show the server logs of a running container package."""
+    """Show the server logs of a container package, or of a v5/v6 bundle served with --detach."""
     from . import container_cli
+
+    entry = localdb.get(target)
+    if entry and entry.get("self_contained"):
+        code = _logs_self_contained(entry, target, follow=follow)
+        if code:
+            raise typer.Exit(code=code)
+        return
 
     try:
         code = container_cli.logs_container(_require_container(target),

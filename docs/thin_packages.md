@@ -126,6 +126,26 @@ the generated `install.sh` and `run.sh`.
 > (`bash run.sh`); `tt-model serve` is the managed wrapper. The author does not write it.
 > `package-thin` generates it; the author writes `model.py`.
 
+## Serving in the background
+
+`tt-model serve <id>` runs a v6 bundle's `run.sh` in the foreground: its output goes to the
+terminal and Ctrl-C stops the server. `tt-model serve <id> --detach` starts it in its own
+session instead, writes its output to `.serve.log` in the install folder (beside the `.serve.pid`
+file `stop` and `ps` read), and returns once the server is running. If `run.sh` exits within the
+first couple of seconds, `serve` fails with the tail of that log instead.
+
+```bash
+tt-model serve you/mymodel --detach
+tt-model logs you/mymodel -f      # follow the boot; returns when the server exits
+tt-model stop you/mymodel
+```
+
+`--detach` returns without waiting for the model to load; wait for `Application startup complete`
+in the log before sending requests. Each serve starts a new log, and `stop` keeps it, so
+`tt-model logs` still shows why the last run ended. A second `serve` of the same install is
+refused while one is running. A server started in the foreground keeps no log, so `logs` points
+at the terminal that started it.
+
 ## Serve profiles
 One install can serve more than one hardware shape, for example a 2-chip Blackhole setup and a
 single P150. Declare each shape as a **serve profile** with `package-thin --profiles <file>`, and
