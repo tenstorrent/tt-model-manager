@@ -511,6 +511,32 @@ def _load_thin_profiles(path: str) -> List[ThinProfile]:
     return out
 
 
+def _load_thin_card(path: str) -> CardSpec:
+    """Read ``package-thin --card``: a YAML (or JSON) mapping of model-card sections.
+
+    The keys are a container package's ``card:`` block, checked the same way (unknown keys,
+    the Hub licence id, the summary length), so a typo fails here rather than on the Hub.
+    """
+    import yaml
+
+    from .container_manifest import CardSettings
+
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise _err(f"--card {path!r} is not a file.")
+    try:
+        data = yaml.safe_load(p.read_text())
+    except yaml.YAMLError as exc:
+        raise _err(f"--card {path}: not valid YAML: {exc}")
+    if not isinstance(data, dict):
+        raise _err(f"--card {path}: expected a mapping of card sections "
+                   "(performance, limitations, description, ...).")
+    try:
+        return CardSettings.model_validate(data)
+    except ValueError as exc:
+        raise _err(f"--card {path}: {exc}")
+
+
 @app.command(rich_help_panel="Publish models")
 def package(
     repo_id: Optional[str] = typer.Argument(
@@ -866,6 +892,11 @@ def package_thin(
         None, "--default-profile", help="The profile run.sh launches when none is asked for "
         "(default: the first in --profiles)."),
     readme: Optional[str] = typer.Option(None, "--readme", help="Authored model card staged verbatim as README.md."),
+    card_file: Optional[str] = typer.Option(
+        None, "--card", help="YAML (or JSON) model-card sections, the keys of a container "
+        "package's card: block (description, intended_use, performance, limitations, license, "
+        "base_model, ...). Recorded in the manifest, where a catalog listing checks them, and "
+        "rendered into README.md unless --readme is given."),
     pipeline_tag: Optional[str] = typer.Option(
         None, "--pipeline-tag", help="The Hugging Face task the model serves (text-generation, "
         "text-to-image, text-to-speech, ...). Recorded in the manifest's card and written to "
@@ -901,7 +932,13 @@ def package_thin(
     if repo_id is None and not out:
         raise _err("Nothing to do: pass a repo_id to push, or --out to stage locally.")
     summary_text = _validate_summary(summary, flag="--summary")
-    if repo_id is None and summary_text and not readme:
+    card = _load_thin_card(card_file) if card_file else None
+    card_summary = hub.normalize_summary(card.summary) if card and card.summary else None
+    if card_summary:
+        if summary_text and summary_text != card_summary:
+            raise _err(f"--summary contradicts {Path(card_file).name}'s summary; give one.")
+        summary_text = card_summary
+    if repo_id is None and summary_text and not (readme or card):
         raise _err("--summary needs a target repo_id (to write on push) or --readme "
                    "(to embed into the staged README.md).")
     model_path = Path(model_py).expanduser()
@@ -1006,6 +1043,15 @@ def package_thin(
             task = check_pipeline_tag(pipeline_tag)
         except ValueError as exc:
             raise _err(f"--pipeline-tag: {exc}")
+    if card and card.pipeline_tag:
+        try:
+            card_tag = check_pipeline_tag(card.pipeline_tag)
+        except ValueError as exc:
+            raise _err(f"--card {card_file}: {exc}")
+        if task and task != card_tag:
+            raise _err(f"--pipeline-tag {task} contradicts {Path(card_file).name}'s pipeline_tag "
+                       f"{card_tag}; give one.")
+        task = card_tag
     readme_task = hub.pipeline_tag_of_readme(readme_path) if readme_path else None
     if readme_task:
         try:
@@ -1039,7 +1085,7 @@ def package_thin(
         weights=weights_block, device_count=device_count, mesh=mesh, env=env_map,
         serve_profiles=serve_profiles, default_profile=default_profile,
         resources=resources, capabilities=capabilities, readme=readme_path,
-        provenance=provenance_path, python_version=python_version, pipeline_tag=task,
+        provenance=provenance_path, python_version=python_version, pipeline_tag=task, card=card,
         tt_metal_version=(
             tt_metal_version
             or packaging.pinned_ttnn_version(Path(requirements).expanduser().read_text()
@@ -1117,6 +1163,10 @@ def package_thin(
     if repo_id is None:
         console.note("no push target — staged only")
         return
+    if _thin_push_ends_listed(repo_id, staged_readme, publish=publish, private=private):
+        _refuse_a_listing_with_card_gaps(
+            manifest.card, repo_id, missing_card_is_a_gap=True,
+            context="push" if publish else "repush", thin=True)
 
     tags = [TT_MODEL_TAG, manifest.arch, manifest.deps.kind, "thin"]
     if mesh_topology:
@@ -2273,7 +2323,8 @@ def search(
 
 
 def _refuse_a_listing_with_card_gaps(
-    card: "Optional[CardSpec]", repo_id: str, *, missing_card_is_a_gap: bool, context: str
+    card: "Optional[CardSpec]", repo_id: str, *, missing_card_is_a_gap: bool, context: str,
+    thin: bool = False,
 ) -> None:
     """Refuse to list a bundle whose model card is missing a required section.
 
@@ -2289,13 +2340,22 @@ def _refuse_a_listing_with_card_gaps(
     is one command away, and a manifest is a JSON file anyone can hand-edit, so there it
     is a gap.
 
-    ``context`` picks the remedy: ``"publish"`` / ``"push"`` / ``"repush"``.
+    ``context`` picks the remedy: ``"publish"`` / ``"push"`` / ``"repush"``; ``thin`` words
+    it for a v6 bundle, whose card comes from ``package-thin --card``.
     """
     from .container_manifest import card_publish_gaps
 
     if card is None:
         if not missing_card_is_a_gap:
             return
+        if thin:
+            raise _err(
+                f"{repo_id} cannot be listed: this v6 bundle was packaged without a model "
+                "card, so there is nothing to check.\n"
+                "  → re-run `tt-model package-thin` with `--card <file>` and push again"
+                + (f" — or `tt-model unpublish {repo_id}` first, if the listing should go."
+                   if context == "repush" else ".")
+            )
         # Branch on context like the gaps arm below: on a re-push the repo IS listed,
         # and re-packaging means the 2.5-4h cold build, so `unpublish` has to be offered
         # too or the only remedy given is one the user cannot act on.
@@ -2322,18 +2382,47 @@ def _refuse_a_listing_with_card_gaps(
         f"re-pushing would leave {repo_id} listed in the catalog with no "
         if context == "repush" else f"{repo_id} cannot be listed: its model card has no "
     )
-    remedy = {
-        "publish": "  then re-package, push, and run `tt-model publish` again.",
-        "push": "  then re-run `tt-model package --container` and `tt-model push <dir> --publish`.",
-        "repush": ("  then re-package and push again — or `tt-model unpublish "
-                   f"{repo_id}` first, if the listing should go."),
-    }[context]
+    if thin:
+        where = "Add to the file you pass to `tt-model package-thin --card`:\n"
+        fields = "\n".join(f"    {g}: ..." for g in gaps)
+        remedy = {
+            "publish": "  then re-run `tt-model package-thin --card <file>`, push, and run "
+                       "`tt-model publish` again.",
+            "push": "  then re-run `tt-model package-thin --card <file>` and push with "
+                    "--publish again.",
+            "repush": ("  then re-run `tt-model package-thin --card <file>` and push again — "
+                       f"or `tt-model unpublish {repo_id}` first, if the listing should go."),
+        }[context]
+    else:
+        where = "Add to your tt-model.yaml:\n"
+        fields = f"    card:\n{fields}"
+        remedy = {
+            "publish": "  then re-package, push, and run `tt-model publish` again.",
+            "push": "  then re-run `tt-model package --container` and `tt-model push <dir> --publish`.",
+            "repush": ("  then re-package and push again — or `tt-model unpublish "
+                       f"{repo_id}` first, if the listing should go."),
+        }[context]
     raise _err(
         lead + " or ".join(gaps) + " section.\n"
         "  A catalog listing is what a stranger picks a model from, so it has to say how\n"
-        "  the model performs and where it falls short. Add to your tt-model.yaml:\n"
-        f"    card:\n{fields}\n" + remedy
+        "  the model performs and where it falls short. " + where + fields + "\n" + remedy
     )
+
+
+def _thin_push_ends_listed(repo_id: str, staged_readme: Path, *, publish: bool,
+                           private: Optional[bool]) -> bool:
+    """Will ``repo_id`` be in the catalog after this v6 upload?
+
+    A staged README replaces the remote card, and the catalog tag with it, unless it carries
+    the tag itself; without one the remote card, and any listing, stays.
+    """
+    if publish:
+        return True
+    if private is True:
+        return False
+    if staged_readme.is_file() and TT_MODEL_CATALOG_TAG not in hub.tags_of_readme(staged_readme):
+        return False
+    return hub.is_listed(repo_id)
 
 
 def _fetch_manifest_for_listing(repo_id: str) -> "Optional[Manifest]":
@@ -2397,14 +2486,17 @@ def publish(
     it stores none of your content, and your repo stays under your governance. Delist with
     ``tt-model unpublish`` (delisting does not make the repo private again).
 
-    A container package must carry the card sections a listing requires (performance and
-    limitations). The check reads the published manifest, so it needs no local files, and
-    it runs BEFORE the visibility change: a refusal never leaves a repo flipped public.
+    A container package or v6 thin bundle must carry the card sections a listing requires
+    (performance and limitations). The check reads the published manifest, so it needs no local
+    files, and it runs BEFORE the visibility change: a refusal never leaves a repo flipped public.
     """
     fetched = _fetch_manifest_for_listing(repo_id)
     if fetched is not None and getattr(fetched, "container", None) is not None:
         _refuse_a_listing_with_card_gaps(
             fetched.container.card, repo_id, missing_card_is_a_gap=False, context="publish")
+    elif fetched is not None and getattr(fetched, "deps", None) is not None:
+        _refuse_a_listing_with_card_gaps(
+            fetched.deps.card, repo_id, missing_card_is_a_gap=False, context="publish", thin=True)
     try:
         was_private = hub.is_private(repo_id)
     except Exception as exc:  # noqa: BLE001
@@ -2998,8 +3090,7 @@ def push(
     out = Path(staged_dir).expanduser()
     # v6 exact-directory push: validate the staged manifest, then upload this directory as-is.
     # Do not call tag_repo: it rewrites README frontmatter after upload, violating byte identity.
-    # A catalog mutation happens only for an explicit --publish request. v6 carries no card
-    # sections (only ContainerSpec.card does), so the card-gap gate has nothing to check here.
+    # A catalog mutation happens only for an explicit --publish request.
     wire_manifest: Optional[Manifest] = None
     manifest_path = out / MANIFEST_NAME
     if manifest_path.is_file():
@@ -3026,6 +3117,11 @@ def push(
                                  f"may drop it: {exc}", marker="!", style="warning")
                     console.note(f"set it again with: tt-model describe {repo} -- <summary>",
                                  marker="→", wrap=False)
+        # Before the upload, like the container gate below.
+        if _thin_push_ends_listed(repo, staged_readme, publish=publish, private=private):
+            _refuse_a_listing_with_card_gaps(
+                wire_manifest.card, repo, missing_card_is_a_gap=True,
+                context="push" if publish else "repush", thin=True)
         _ensure_repo(repo, private)
         # Embed only for the upload; the staged directory stays byte-identical afterwards.
         original_readme = staged_readme.read_bytes() if prev_summary else None

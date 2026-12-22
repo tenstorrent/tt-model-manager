@@ -244,6 +244,33 @@ tt-model package-thin me/moss-image --kind tt-dit-server --app moss_image_app:ap
 - A bundle published before this field existed has no `deps.card`; readers treat that as
   "unknown", never as "no task".
 
+## The model card: `--card`
+
+`--card <file>` takes the same sections a v5.1 container package writes under `card:` in its
+`tt-model.yaml` (`description`, `intended_use`, `performance`, `limitations`, `license`,
+`base_model`, `summary`, `pipeline_tag`, ...; see [container_packages.md](container_packages.md)),
+as a YAML or JSON mapping. They are checked the same way (an unknown key or a licence id the Hub
+would refuse fails here) and recorded in `deps.card`.
+
+```yaml
+# card.yaml
+description: Qwen3-8B on one Blackhole chip.
+performance: |
+  | profile | isl | osl | concurrency | n | ttft | prefill | decode | e2el |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | default | 128 | 128 | 1 | 10 | 80 ms | 1600 tok/s | 30 tok/s/u | 4.3 s |
+limitations: Text only. Tool calling is untested.
+license: {id: apache-2.0}
+```
+
+- Without `--readme`, the sections are rendered into the staged `README.md` in the container
+  card's order, with the license, task, `base_model` (default: the `--weights` repo) and summary
+  in its frontmatter. With `--readme`, the authored README is staged as given and the sections
+  are recorded in the manifest only.
+- A `pipeline_tag` or `summary` in the file must agree with `--pipeline-tag` / `--summary`.
+- `performance` and `limitations` are what a catalog listing requires
+  (see [publishing.md](publishing.md)); packaging and an unlisted push do not need them.
+
 ## Host prerequisites
 A Tenstorrent PCIe **card**, its **firmware and driver**, and **SFPI** (the SFPU programming
 interface compiler). SFPI is a separate, externally managed host dependency, provisioned by

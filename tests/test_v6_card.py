@@ -99,6 +99,7 @@ def _argv(tmp_path, *extra, repo="me/dit"):
 def pushed(monkeypatch):
     seen = {}
     monkeypatch.setattr(cli, "_ensure_repo", lambda *a, **k: None)
+    monkeypatch.setattr(hub, "is_listed", lambda r: False)
     monkeypatch.setattr(hub, "push_folder", lambda *a, **k: None)
     monkeypatch.setattr(hub, "read_summary_if_exists", lambda repo_id: None)
     monkeypatch.setattr(hub, "tag_repo", lambda repo_id, tags, **k: seen.update(tags=tags, **k))
