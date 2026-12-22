@@ -50,6 +50,7 @@ from .manifest import (
     ThinProfile,
     WeightsRef,
     check_pipeline_tag,
+    check_thin_command,
     compare,
     thin_default_pipeline_tag,
 )
@@ -788,10 +789,16 @@ def package_thin(
         "vllm", "--kind", help='Serving front end run.sh launches: "vllm" (default; needs '
         '--metadata or --arch-name/--main-class) or "tt-dit-server" (no tokens/KV-cache/'
         "continuous batching — needs --app instead, serves it directly with uvicorn; matches "
-        "the same-named v5.1 CONTAINER kind)."),
+        'the same-named v5.1 CONTAINER kind) or "http-server" (the model\'s own HTTP server — '
+        "needs --command; matches the same-named v5.1 CONTAINER kind)."),
     asgi_app: Optional[str] = typer.Option(
         None, "--app", help='"module:attribute" ASGI target run.sh serves with uvicorn. '
         'Required for --kind tt-dit-server; not used by --kind vllm.'),
+    server_command: Optional[str] = typer.Option(
+        None, "--command", help="--kind http-server: the server's launch command, run from the "
+        "bundle folder with the venv's python first on PATH, e.g. 'python server.py --host "
+        "{host} --port {port}'. {port} is required and becomes the port `tt-model serve` picks; "
+        "{host} becomes 0.0.0.0. Every .py/.sh it names must ship (--model-py or --extra-code)."),
     requirements: Optional[str] = typer.Option(
         None, "--requirements", help="requirements.txt of pip pins (stock ttnn and the model's deps). "
         "Omitted => a template that pins stock ttnn."),
@@ -871,7 +878,7 @@ def package_thin(
         "text-to-image, text-to-speech, ...). Recorded in the manifest's card and written to "
         "the README frontmatter, so the Hub, `check`, and tools reading the pulled bundle agree. "
         "Default: an authored --readme's pipeline_tag, else the kind's (text-generation for "
-        "vllm; none for tt-dit-server, whose task only you know)."),
+        "vllm; none for tt-dit-server or http-server, whose task only you know)."),
     provenance: Optional[str] = typer.Option(
         None, "--provenance", help="JSON object staged verbatim as PROVENANCE.json."),
     name: Optional[str] = typer.Option(None, "--name"),
@@ -912,6 +919,9 @@ def package_thin(
                    "generates; rename the runner.")
     if kind not in THIN_KINDS:
         raise _err(f"--kind {kind!r} is not supported; use one of {THIN_KINDS}.")
+    if server_command is not None and kind != "http-server":
+        raise _err("--command is only used by --kind http-server.")
+    command_argv: Optional[List[str]] = None
     vmeta: Optional[dict] = None
     if kind == "vllm":
         if asgi_app:
@@ -924,7 +934,7 @@ def package_thin(
             vmeta = {"arch": arch_name, "main_class": main_class}
         else:
             raise _err("Provide the serving entrypoint: --metadata, or both --arch-name and --main-class.")
-    else:
+    elif kind == "tt-dit-server":
         if not asgi_app:
             raise _err(f"--kind {kind!r} needs --app (a \"module:attribute\" ASGI target).")
         if ":" not in asgi_app:
@@ -937,6 +947,22 @@ def package_thin(
         # No tokens/KV-cache/continuous batching for this kind — nothing for vLLM to do, so the
         # vLLM install step is force-disabled regardless of --vllm/--no-vllm (mirrors the same-named
         # v5.1 container kind, which never exposes vLLM options at all).
+        with_vllm = False
+    else:
+        if not server_command:
+            raise _err(f"--kind {kind} needs --command (the server's launch command).")
+        try:
+            command_argv = shlex.split(server_command)
+            check_thin_command(command_argv)
+            packaging.check_thin_command_ships(
+                command_argv, model_py=model_path,
+                extra_code=Path(extra_code).expanduser() if extra_code else None)
+        except ValueError as exc:
+            raise _err(f"--command: {exc}")
+        if asgi_app:
+            raise _err(f"--kind {kind} runs --command, not an ASGI app; drop --app.")
+        if metadata or arch_name or main_class:
+            raise _err(f"--kind {kind} serves no vLLM; --metadata/--arch-name/--main-class don't apply.")
         with_vllm = False
     resolved_arch = arch or metal.detect_device(arch_override=arch).arch
     if not resolved_arch:
@@ -1037,6 +1063,7 @@ def package_thin(
         vllm_common_requirements=common_path,
         vllm_version=vllm_version, with_vllm=with_vllm,
         weights=weights_block, device_count=device_count, mesh=mesh, env=env_map,
+        command=command_argv,
         serve_profiles=serve_profiles, default_profile=default_profile,
         resources=resources, capabilities=capabilities, readme=readme_path,
         provenance=provenance_path, python_version=python_version, pipeline_tag=task,
@@ -1080,7 +1107,9 @@ def package_thin(
         console.note(f"arch registration: {manifest.entrypoint.arch_name}  ->  "
                      f"{manifest.entrypoint.cls}", marker="•")
     else:
-        console.note(f"serves: {manifest.deps.app}  (uvicorn, kind={manifest.deps.kind})")
+        console.note(f"serves: {shlex.join(manifest.deps.command)}  (kind={manifest.deps.kind})"
+                     if manifest.deps.command else
+                     f"serves: {manifest.deps.app}  (uvicorn, kind={manifest.deps.kind})")
     if manifest.weights:
         console.note(f"weights (pointer): {manifest.weights.repo_id}", marker="•")
     card_task = manifest.card.pipeline_tag if manifest.card else None

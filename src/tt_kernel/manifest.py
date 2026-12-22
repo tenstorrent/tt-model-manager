@@ -145,7 +145,7 @@ class Vllm(BaseModel):
 # Every value ``Deps.kind`` accepts. Kept as a single source of truth so the CLI (fail-fast, a
 # clean error before any staging work happens) and ``stage_thin_package``/``render_run_sh``
 # (defense-in-depth for callers that build a ``Deps`` directly) validate against the same list.
-THIN_KINDS = ("vllm", "tt-dit-server")
+THIN_KINDS = ("vllm", "tt-dit-server", "http-server")
 
 # A thin kind's task when the author states none (as the container launchers' DEFAULT_PIPELINE_TAG).
 # A tt-dit-server app's API is its author's own, so it has no default.
@@ -169,6 +169,26 @@ def check_pipeline_tag(tag: str) -> str:
             "e.g. text-generation, text-to-image, text-to-speech."
         )
     return norm
+
+
+# The placeholders an http-server kind's ``Deps.command`` may name, as the container kind's
+# ``launchers.HttpServerLauncher.PLACEHOLDERS``; run.sh fills them at serve.
+THIN_COMMAND_PLACEHOLDERS = ("{host}", "{port}")
+
+
+def check_thin_command(command: List[str]) -> None:
+    """Raise ValueError when an http-server kind's launch argv cannot be served as declared."""
+    if not command or not all(isinstance(a, str) and a for a in command):
+        raise ValueError("the http-server kind needs a launch command: a non-empty argv, e.g. "
+                         "python server.py --host {host} --port {port}")
+    found = {t for a in command for t in re.findall(r"\{[a-z_]+\}", a)}
+    unknown = found - set(THIN_COMMAND_PLACEHOLDERS)
+    if unknown:
+        raise ValueError(f"the command has unknown placeholder(s) {sorted(unknown)}; "
+                         f"supported: {', '.join(THIN_COMMAND_PLACEHOLDERS)}")
+    if "{port}" not in found:
+        raise ValueError("the command never names {port}, so it would ignore the port "
+                         "`tt-model serve` picks and serve somewhere nothing looks.")
 
 
 class Deps(BaseModel):
@@ -239,6 +259,9 @@ class Deps(BaseModel):
     app: Optional[str] = None
     # The v6 analog of ContainerSpec.card. None means "cannot tell", not "no task".
     card: Optional["CardSpec"] = None
+    # The launch argv an "http-server" kind runs from the bundle folder, with {host}/{port}
+    # placeholders — the v6 analog of ContainerSpec.runtime["command"]. None for every other kind.
+    command: Optional[List[str]] = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_fields(self, handler):
@@ -248,6 +271,8 @@ class Deps(BaseModel):
             data.pop("custom_ops", None)
         if self.card is None:
             data.pop("card", None)
+        if self.command is None:
+            data.pop("command", None)
         return data
 
 
