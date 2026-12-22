@@ -860,8 +860,9 @@ def package_thin(
     env: Optional[List[str]] = typer.Option(None, "--env", help="KEY=VALUE serving env (repeatable)."),
     profiles_file: Optional[str] = typer.Option(
         None, "--profiles", help="YAML list of serve profiles (name, description, device_count, "
-        "mesh, fabric, env, extra_args); each overrides the bundle-level values above and inherits "
-        "the rest. `tt-model serve <id> --profile <name>` picks one."),
+        "mesh, fabric, env, extra_args, max_model_len, max_num_seqs, block_size, trace_region_bytes, "
+        "tool_parser, reasoning_parser, tt_additional_config); each overrides the bundle-level "
+        "values above and inherits the rest. `tt-model serve <id> --profile <name>` picks one."),
     default_profile: Optional[str] = typer.Option(
         None, "--default-profile", help="The profile run.sh launches when none is asked for "
         "(default: the first in --profiles)."),
@@ -2926,8 +2927,11 @@ def _print_thin_profiles(target: str, m: Manifest) -> None:
     for p in m.thin_profiles:
         e = m.with_thin_profile(p.name)
         mesh = e.mesh.topology if e.mesh and e.mesh.topology else "-"
+        settings = " ".join(f"{k}={json.dumps(v) if isinstance(v, dict) else v}"
+                            for k, v in p.engine_settings().items())
         console.check_row(table, "•", p.name + (" (default)" if p.name == default else ""),
-                          found=f"{e.device_count} chip(s) · {mesh}", need=p.description or "")
+                          found=f"{e.device_count} chip(s) · {mesh}",
+                          need=" · ".join(x for x in (p.description, settings) if x))
     console.print_table(table)
 
 

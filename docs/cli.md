@@ -46,7 +46,7 @@ and go straight to launch. For a v5.1 container package, `serve` runs the image 
 own options and can appear before or after the bundle id. Anything else after the id passes through to vLLM unchanged. This rule is the
 same for every package format. `--profile` picks a serve profile of a v5.1 container package or of a
 v6 bundle that declares profiles (`serve` checks the name, and the bundle's `run.sh` applies the
-profile's chips, mesh, env and args; see
+profile's chips, mesh, env, args and engine settings; see
 [thin_packages.md](thin_packages.md#serve-profiles)). `--device-id` and `--name` act only on a
 v5.1 container package. A v5/v6 bundle without profiles has one launch config, so `serve` ignores
 `--profile` there, as it ignores `--device-id` and `--name` on any v5/v6 bundle, and prints a note

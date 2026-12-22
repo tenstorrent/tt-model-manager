@@ -823,7 +823,11 @@ def render_run_sh(manifest: Manifest) -> str:
     author_env = dict(manifest.env or {})
     # Serve profiles: run.sh's profile switch sets the chips, mesh, env and launch args per profile,
     # so the rest of the script renders once from the bundle without those values.
-    profile_switch = _render_profile_switch(manifest, launch_args=not is_dit_kind)
+    # Engine flags a profile overrides move into its arm (every arm renders the resolved value).
+    profiled = set() if is_dit_kind else {
+        k for p in manifest.thin_profiles for k in p.engine_settings()}
+    profile_switch = _render_profile_switch(manifest, launch_args=not is_dit_kind,
+                                            engine_knobs=[k for k in _ENGINE_KNOBS if k in profiled])
     if profile_switch:
         res = manifest.resources
         manifest = manifest.model_copy(update={
@@ -929,28 +933,13 @@ export MODEL_WEIGHTS_DIR="$resolved_hf_model"
         weight_prefetch = weight_prefetch.replace(
             "__TT_WEIGHT_REVISION_ARG__", revision_arg
         ).replace("__TT_WEIGHT_PATTERNS_ARG__", shlex.quote(json.dumps(patterns)))
-    # The TT vLLM backend REQUIRES a supported batch size and a concrete block_size (its default
-    # of 256 / None both fail), so always emit them — from the manifest's resources, with the
-    # known-good tt_transformers defaults when unset.
+    # Engine flags no profile overrides (see _engine_args); a profiled one is in every arm.
     res = manifest.resources
-    max_num_seqs = (res.max_num_seqs if res and res.max_num_seqs else 32)
-    block_size = (res.block_size if res and res.block_size else 64)
-    serving_args = ["--max_num_seqs", str(max_num_seqs), "--block_size", str(block_size)]
+    base_knobs = [k for k in _ENGINE_KNOBS if k not in profiled]
+    serving_args = _engine_args(manifest, [k for k in base_knobs if k in _BATCH_KNOBS])
     if weights_rev:
         serving_args.extend(["--revision", weights_rev, "--tokenizer-revision", weights_rev])
-    if res and res.max_model_len:
-        serving_args.extend(["--max_model_len", str(res.max_model_len)])
-    # Tool/reasoning parsers, if the manifest declares them. Same vLLM flag spelling the
-    # container path uses (see launchers._capability_argv): vLLM's FlexibleArgumentParser
-    # normalizes '_'->'-', so '--tool_parser' would become the nonexistent '--tool-parser';
-    # the real flag is '--tool-call-parser', and vLLM hard-errors on it without
-    # '--enable-auto-tool-choice'. '--reasoning_parser' normalizes to the valid '--reasoning-parser'.
-    cap = manifest.capabilities
-    if cap is not None:
-        if cap.tool_parser:
-            serving_args.extend(["--enable-auto-tool-choice", "--tool-call-parser", cap.tool_parser])
-        if cap.reasoning_parser:
-            serving_args.extend(["--reasoning_parser", cap.reasoning_parser])
+    serving_args += _engine_args(manifest, [k for k in base_knobs if k not in _BATCH_KNOBS])
     if res and res.extra_args:
         serving_args.extend(str(a) for a in res.extra_args)
     # Fabric + trace region for the TT backend, rendered into --additional-config as JSON — the
@@ -1067,6 +1056,34 @@ _P150_MGD_LINES = """
     fi"""
 
 
+# vLLM flags run.sh renders from the manifest, in argv order (--revision goes after the first two).
+_ENGINE_KNOBS = ("max_num_seqs", "block_size", "max_model_len", "tool_parser", "reasoning_parser")
+_BATCH_KNOBS = ("max_num_seqs", "block_size")
+
+
+def _engine_args(manifest: Manifest, knobs: List[str]) -> List[str]:
+    """vLLM argv for the named ``_ENGINE_KNOBS``, from the manifest's resources and capabilities."""
+    res, cap = manifest.resources, manifest.capabilities
+    out: List[str] = []
+    for k in knobs:
+        # The TT backend rejects vLLM's batch-size and block-size defaults (256 / None), so both
+        # are always emitted, with the known-good tt_transformers values when unset.
+        if k == "max_num_seqs":
+            out += ["--max_num_seqs", str(res.max_num_seqs if res and res.max_num_seqs else 32)]
+        elif k == "block_size":
+            out += ["--block_size", str(res.block_size if res and res.block_size else 64)]
+        elif k == "max_model_len" and res and res.max_model_len:
+            out += ["--max_model_len", str(res.max_model_len)]
+        # Same spelling as the container path (launchers._capability_argv): vLLM normalizes
+        # '_'->'-', so the tool flag must be '--tool-call-parser', which vLLM refuses without
+        # '--enable-auto-tool-choice'; '--reasoning_parser' normalizes to '--reasoning-parser'.
+        elif k == "tool_parser" and cap and cap.tool_parser:
+            out += ["--enable-auto-tool-choice", "--tool-call-parser", cap.tool_parser]
+        elif k == "reasoning_parser" and cap and cap.reasoning_parser:
+            out += ["--reasoning_parser", cap.reasoning_parser]
+    return out
+
+
 def _tt_additional_config(manifest: Manifest) -> Dict[str, object]:
     """The ``{"tt": ...}`` payload of vLLM's ``--additional-config``: the author's values + fabric/trace."""
     res = manifest.resources
@@ -1078,13 +1095,15 @@ def _tt_additional_config(manifest: Manifest) -> Dict[str, object]:
     return tt_cfg
 
 
-def _render_profile_switch(manifest: Manifest, *, launch_args: bool) -> str:
+def _render_profile_switch(manifest: Manifest, *, launch_args: bool,
+                           engine_knobs: List[str]) -> str:
     """run.sh's serve-profile switch, or "" for a bundle without profiles.
 
     ``TT_MODEL_PROFILE`` picks the profile (default: ``deps.default_profile``). Each arm sets the
     chip count, chip list and mesh the rest of run.sh reads, defines ``_tt_profile_env`` (called
     where the bundle's own env is exported), and puts the profile's launch args ahead of the
-    caller's in ``"$@"``, which every kind's command ends with.
+    caller's in ``"$@"``, which every kind's command ends with. ``engine_knobs`` are the
+    ``_ENGINE_KNOBS`` some profile overrides; every arm renders them, and the base command does not.
     """
     if not manifest.thin_profiles:
         return ""
@@ -1100,7 +1119,8 @@ def _render_profile_switch(manifest: Manifest, *, launch_args: bool) -> str:
         mesh = m.mesh.topology if m.mesh and m.mesh.topology else ""
         args: List[str] = []
         if launch_args:
-            args = [str(a) for a in (m.resources.extra_args if m.resources else [])]
+            args = _engine_args(m, engine_knobs)
+            args += [str(a) for a in (m.resources.extra_args if m.resources else [])]
             tt_cfg = _tt_additional_config(m) if manifest.deps.kind == "vllm" else {}
             if tt_cfg:
                 args += ["--additional-config", json.dumps({"tt": tt_cfg})]
