@@ -54,6 +54,8 @@ auxiliary_weights:
 #                              --host, "{host}", --port, "{port}"]
 #                    ready_line: '"event": "ready"'  # the log substring that marks the
 #                    # boot done (the model servers log structured JSON events)
+#                    openai_compatible: true  # it answers /v1/chat/completions and
+#                    # /v1/models (default false)
 #                  serve:
 #                    args: [--mtp, "4", --lanes, "4"]
 #                This kind installs no engine and no default HTTP stack — runtime

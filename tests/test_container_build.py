@@ -506,6 +506,15 @@ def test_usage_is_the_authors_notes_under_capabilities():
     assert caps.index("http://127.0.0.1") < caps.index("Send `tools`")
 
 
+def test_an_http_server_card_names_the_openai_api_only_when_declared():
+    from test_container_run import HTTP
+
+    assert "**not** an OpenAI-compatible" in _card(**HTTP)
+    card = _card(**{**HTTP, "runtime": {**HTTP["runtime"], "openai_compatible": True}})
+    assert "speaks the OpenAI chat API at `http://127.0.0.1:20000/v1`" in card
+    assert "**not** an OpenAI-compatible" not in card
+
+
 def test_a_fork_card_names_the_openai_endpoint_and_its_own_ready_line():
     """`vllm-fork` has a different launcher, ready line and serve path; until now no card
     test exercised it, which is how a reworded SERVER_DESC could break every fork card
@@ -948,6 +957,25 @@ def test_a_diffusion_card_claims_no_text_generation_task():
         build.render_model_card(ContainerManifest.model_validate(raw), _built())
         .split("---")[1])
     assert meta["pipeline_tag"] == "text-to-image"
+
+
+def test_an_http_server_card_claims_text_generation_only_when_declared():
+    """An http-server that declares the OpenAI chat API gets the chat task, so a pulled
+    package's `tt-model check "hello"` sends a chat request instead of only a health
+    check; one that declares nothing still claims no task."""
+    import yaml
+    from test_container_run import HTTP
+    from tt_kernel.launchers import default_pipeline_tag
+
+    declared = {**HTTP, "runtime": {**HTTP["runtime"], "openai_compatible": True}}
+    assert "pipeline_tag" not in yaml.safe_load(_card(**HTTP).split("---")[1])
+    assert yaml.safe_load(_card(**declared).split("---")[1])["pipeline_tag"] == "text-generation"
+    assert default_pipeline_tag("http-server", HTTP["runtime"]) is None
+    assert default_pipeline_tag("http-server", declared["runtime"]) == "text-generation"
+    # ...and what the author states still wins
+    stated = yaml.safe_load(_card(**declared, card={"pipeline_tag": "image-text-to-text"})
+                            .split("---")[1])
+    assert stated["pipeline_tag"] == "image-text-to-text"
 
 
 def test_every_kind_declares_a_default_pipeline_tag():

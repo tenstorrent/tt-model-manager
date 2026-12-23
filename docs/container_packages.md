@@ -167,8 +167,12 @@ publishing `device_count: 1` with nothing said. Box names (`QB2`, `T3K`, `TG`) b
   `command`, the launch argv recorded verbatim with `{host}`/`{port}` placeholders that
   `serve` substitutes (`{port}` is required); every `.py`/`.sh` it runs must be covered by
   the allowlist. Optional: `ready_line` (the log substring that marks the boot done; default
-  `"event": "ready"`), `packages` (what the server needs beyond tt-metal's editable
-  install — no engine and no default HTTP stack are installed), and `lock`. Like
+  `"event": "ready"`), `openai_compatible` (`true` when the server answers
+  `/v1/chat/completions` and `/v1/models`, so the card, the ready hints and the
+  `tt.model.openai_compatible` label say so, and the card's `pipeline_tag` defaults to
+  `text-generation`; default `false`), `packages` (what the server
+  needs beyond tt-metal's editable install — no engine and no default HTTP stack are
+  installed), and `lock`. Like
   `tt-dit-server`, it needs only `hardware` and `mesh_device`; the validated serving
   knobs go in `serve.args`, which merge per profile.
 
@@ -337,8 +341,8 @@ its name or routes (`docker inspect --format '{{json .Config.Labels}}' <containe
 `tt.model.kind`, `tt.model.openai_compatible`, `tt.model.tool_calling`, `tt.model.reasoning`,
 `tt.model.port`, `tt.model.manifest_schema` — all derived from the manifest.
 `openai_compatible` means the server speaks the OpenAI chat API; it comes from the kind's launcher,
-so it is `true` for `vllm-plugin`/`vllm-fork` and `false` for `tt-dit-server` and `http-server`
-(even a server that answers `/v1/models`). `tool_calling` and `reasoning` read only the profile's
+so it is `true` for `vllm-plugin`/`vllm-fork`, `false` for `tt-dit-server`, and for `http-server`
+whatever the author declares in `runtime.openai_compatible` (default `false`). `tool_calling` and `reasoning` read only the profile's
 `capabilities`, so a server that turns tools on through its own argv still shows `false`. A
 semantic task label (`chat` / `image_generation` / …) is not guessed; `kind` + `openai_compatible` already distinguish a chat stack from a diffusion one.
 

@@ -1372,7 +1372,7 @@ def _card_capabilities(m: ContainerManifest) -> List[str]:
     server was started for it — the most expensive kind of wrong, since the client
     silently gets prose back instead of ``tool_calls``.
     """
-    from .launchers import launcher_for
+    from .launchers import launcher_for, openai_compatible
     from .manifest import DEFAULT_PORT
 
     launcher = launcher_for(m.kind)
@@ -1390,6 +1390,13 @@ def _card_capabilities(m: ContainerManifest) -> List[str]:
             "",
         ]
         lines += _capability_notes(m)
+    elif openai_compatible(m.kind, m.runtime):
+        lines += [
+            f"The server speaks the OpenAI chat API at `http://127.0.0.1:{DEFAULT_PORT}/v1` "
+            "(or whichever port your serve command reported): chat completions and "
+            "`/v1/models`.",
+            "",
+        ]
     else:
         lines += [
             f"This package exposes {launcher.SERVER_DESC} on port {DEFAULT_PORT}, "

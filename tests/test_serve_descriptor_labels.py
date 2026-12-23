@@ -92,6 +92,11 @@ def test_an_http_server_is_not_openai_compatible():
     assert labels[f"{_NS}.openai_compatible"] == "false"
 
 
+def test_an_http_server_that_declares_the_openai_api_is_labelled_so():
+    http = {**HTTP, "runtime": {**HTTP["runtime"], "openai_compatible": True}}
+    assert _labels(_wire(**http))[f"{_NS}.openai_compatible"] == "true"
+
+
 def test_openai_compatible_is_read_from_the_launcher(monkeypatch):
     """The label follows the kind's launcher, not a hardcoded list of kinds."""
     monkeypatch.setattr(launchers.HttpServerLauncher, "OPENAI_COMPATIBLE", True)
