@@ -981,7 +981,8 @@ class HttpServerLauncher:
     # OpenAI-compatible says so with ``runtime.openai_compatible: true``.
     SERVER_DESC = "the model's own HTTP server"
     OPENAI_COMPATIBLE = False
-    DEFAULT_PIPELINE_TAG: Optional[str] = None  # the author's API shape is their own
+    # used only when runtime.openai_compatible is true (default_pipeline_tag gates on it)
+    DEFAULT_PIPELINE_TAG: Optional[str] = "text-generation"
 
     PYTORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
 

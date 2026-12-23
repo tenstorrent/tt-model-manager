@@ -169,7 +169,8 @@ publishing `device_count: 1` with nothing said. Box names (`QB2`, `T3K`, `TG`) b
   the allowlist. Optional: `ready_line` (the log substring that marks the boot done; default
   `"event": "ready"`), `openai_compatible` (`true` when the server answers
   `/v1/chat/completions` and `/v1/models`, so the card, the ready hints and the
-  `tt.model.openai_compatible` label say so; default `false`), `packages` (what the server
+  `tt.model.openai_compatible` label say so, and the card's `pipeline_tag` defaults to
+  `text-generation`; default `false`), `packages` (what the server
   needs beyond tt-metal's editable install — no engine and no default HTTP stack are
   installed), and `lock`. Like
   `tt-dit-server`, it needs only `hardware` and `mesh_device`; the validated serving

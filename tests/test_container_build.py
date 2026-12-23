@@ -959,6 +959,25 @@ def test_a_diffusion_card_claims_no_text_generation_task():
     assert meta["pipeline_tag"] == "text-to-image"
 
 
+def test_an_http_server_card_claims_text_generation_only_when_declared():
+    """An http-server that declares the OpenAI chat API gets the chat task, so a pulled
+    package's `tt-model check "hello"` sends a chat request instead of only a health
+    check; one that declares nothing still claims no task."""
+    import yaml
+    from test_container_run import HTTP
+    from tt_kernel.launchers import default_pipeline_tag
+
+    declared = {**HTTP, "runtime": {**HTTP["runtime"], "openai_compatible": True}}
+    assert "pipeline_tag" not in yaml.safe_load(_card(**HTTP).split("---")[1])
+    assert yaml.safe_load(_card(**declared).split("---")[1])["pipeline_tag"] == "text-generation"
+    assert default_pipeline_tag("http-server", HTTP["runtime"]) is None
+    assert default_pipeline_tag("http-server", declared["runtime"]) == "text-generation"
+    # ...and what the author states still wins
+    stated = yaml.safe_load(_card(**declared, card={"pipeline_tag": "image-text-to-text"})
+                            .split("---")[1])
+    assert stated["pipeline_tag"] == "image-text-to-text"
+
+
 def test_every_kind_declares_a_default_pipeline_tag():
     """The frontmatter's `pipeline_tag` default is read off the launcher, never decided by
     string-comparing SERVER_DESC — the same coupling that once broke every fork card."""
