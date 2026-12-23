@@ -22,6 +22,9 @@ permissions:
   contents: read
   pull-requests: read
   copilot-requests: write
+# DOC_SKILLS_TOKEN is a repository secret with read-only access to tenstorrent/doc-skills.
+# Pull requests from forks do not receive repository secrets, so on those the doc-skills
+# checkout fails. That is intended: the review is advisory, and a fork PR simply gets no review.
 checkout:
   - fetch-depth: 0
   - repository: tenstorrent/doc-skills
