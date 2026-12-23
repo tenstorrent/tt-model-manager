@@ -1,0 +1,41 @@
+name: docs-review lock check
+
+# docs-review.lock.yml is generated from docs-review.md by `gh aw compile`. This check
+# recompiles it and fails if the committed file differs, so a hand edit or a stale lock
+# cannot reach main. When you change docs-review.md, run `gh aw compile docs-review` and
+# commit the result. To move to a newer gh-aw, change GH_AW_VERSION below together with
+# the lock file.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/docs-review.md"
+      - ".github/workflows/docs-review.lock.yml"
+      - ".github/aw/actions-lock.json"
+      - ".github/workflows/docs-review-lock-check.yml"
+
+permissions:
+  contents: read
+
+env:
+  GH_AW_VERSION: v1.0.1
+
+jobs:
+  lock-in-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install gh-aw
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh extension install github/gh-aw --pin "$GH_AW_VERSION"
+
+      - name: Recompile docs-review and compare with the committed lock file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh aw compile docs-review
+          if ! git diff --exit-code -- .github/workflows/docs-review.lock.yml .github/aw/actions-lock.json; then
+            echo "::error::docs-review.lock.yml is not what 'gh aw compile docs-review' ($GH_AW_VERSION) produces from docs-review.md. Recompile it and commit the result."
+            exit 1
+          fi
