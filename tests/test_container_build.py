@@ -520,6 +520,16 @@ def test_a_fork_card_names_the_openai_endpoint_and_its_own_ready_line():
     assert "not** an OpenAI-compatible" not in card
 
 
+def test_an_http_server_card_names_the_ready_line_its_manifest_sets():
+    """serve waits for runtime.ready_line, so the card must name that line, not the default."""
+    from test_container_run import HTTP
+
+    assert 'is ready when it logs `"event": "ready"`' in _card(**HTTP)
+    card = _card(**{**HTTP, "runtime": {**HTTP["runtime"], "ready_line": "[SERVER READY]"}})
+    assert "is ready when it logs `[SERVER READY]`" in card
+    assert '"event": "ready"' not in card
+
+
 def test_the_card_documents_tool_calling_and_reasoning_when_declared():
     card = _card(serve={**BASE["serve"],
                         "capabilities": {"tool_parser": "hermes",
