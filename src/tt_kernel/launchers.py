@@ -969,9 +969,7 @@ class HttpServerLauncher:
     # says when it is serving, and ``runtime.ready_line`` pins what that looks like.
     # The default matches the structured-JSON event form ("{"event": "ready", ...}")
     # the tt-metal model servers log; override it for a server that logs otherwise.
-    # the log substring that marks this server's boot as done, as a CLASS attribute:
-    # build.py's generated README consumes `launcher.READY_LINE` for every kind. The
-    # manifest's runtime.ready_line overrides it per package (see ready_probe).
+    # The kind's fallback; ready_line() reads the manifest's runtime.ready_line first.
     DEFAULT_READY_LINE = '"event": "ready"'
     READY_LINE = DEFAULT_READY_LINE
 
@@ -1126,7 +1124,7 @@ class HttpServerLauncher:
     def ready_probe(self, m: Manifest) -> str:
         container = getattr(m, "container", None)
         runtime = getattr(container, "runtime", {}) if container is not None else {}
-        return str(runtime.get("ready_line") or self.DEFAULT_READY_LINE)
+        return ready_line(self.name, runtime)
 
     def boot_phases(self, m: Manifest) -> Tuple[Phase, ...]:
         """The boot's landmarks, for `serve`'s progress view (see boot_progress)."""
@@ -1389,6 +1387,14 @@ def launcher_for(kind: str):
         raise LauncherError(
             f"unsupported kind {kind!r}; supported: " + ", ".join(sorted(KINDS))
         ) from None
+
+
+def ready_line(kind: str, runtime: Dict[str, object]) -> str:
+    """The log line that marks a boot done: ``runtime.ready_line`` where the kind takes one."""
+    launcher = launcher_for(kind)
+    if "ready_line" in getattr(launcher, "RUNTIME_KEYS", ()):
+        return str(runtime.get("ready_line") or launcher.READY_LINE)
+    return launcher.READY_LINE
 
 
 def openai_compatible(kind: str, runtime: Dict[str, object]) -> bool:

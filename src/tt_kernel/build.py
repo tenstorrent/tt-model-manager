@@ -1497,7 +1497,7 @@ def render_model_card(m: ContainerManifest, built: Dict[str, object]) -> str:
     commit only as a working public link.
     """
     from . import TT_MODEL_TAG
-    from .launchers import launcher_for
+    from .launchers import launcher_for, ready_line
     from .manifest import DEFAULT_PORT
 
     tt_metal = built.get("tt_metal") or {}
@@ -1570,7 +1570,7 @@ def render_model_card(m: ContainerManifest, built: Dict[str, object]) -> str:
            f"on port {DEFAULT_PORT} (or the next free port, if that one is busy)")
         + ". The first start compiles kernels for your device, which takes several minutes; "
         + ("the group" if hasattr(launcher_for(m.kind), "card_members") else "the server")
-        + f" is ready when it logs `{launcher_for(m.kind).READY_LINE}`.",
+        + f" is ready when it logs `{ready_line(m.kind, m.runtime)}`.",
         "",
         # Required by AGENTS.md invariant 1: the card must never need tt-cli.
         f"Without tt-cli: `tt-model serve {m.repo}`.",
