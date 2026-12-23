@@ -88,7 +88,8 @@ only `hardware` and `mesh_device`.
 `http-server` needs `runtime.command` — the validated launch argv as a list, with `{host}` /
 `{port}` placeholders (`{port}` is required). Every `.py`/`.sh` it runs must be covered by
 the allowlist. Set `runtime.ready_line` if the server's ready log line is not the default
-`"event": "ready"`, and put serving knobs in `serve.args`. Like `tt-dit-server`, it needs
+`"event": "ready"`, set `runtime.openai_compatible: true` if it answers `/v1/chat/completions`
+and `/v1/models`, and put serving knobs in `serve.args`. Like `tt-dit-server`, it needs
 only `hardware` and `mesh_device`. See `examples/container-example.yaml`.
 
 ## Step 4 — Build the `source.code` allowlist (the part agents get wrong)

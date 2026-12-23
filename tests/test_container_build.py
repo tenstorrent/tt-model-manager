@@ -506,6 +506,15 @@ def test_usage_is_the_authors_notes_under_capabilities():
     assert caps.index("http://127.0.0.1") < caps.index("Send `tools`")
 
 
+def test_an_http_server_card_names_the_openai_api_only_when_declared():
+    from test_container_run import HTTP
+
+    assert "**not** an OpenAI-compatible" in _card(**HTTP)
+    card = _card(**{**HTTP, "runtime": {**HTTP["runtime"], "openai_compatible": True}})
+    assert "speaks the OpenAI chat API at `http://127.0.0.1:20000/v1`" in card
+    assert "**not** an OpenAI-compatible" not in card
+
+
 def test_a_fork_card_names_the_openai_endpoint_and_its_own_ready_line():
     """`vllm-fork` has a different launcher, ready line and serve path; until now no card
     test exercised it, which is how a reworded SERVER_DESC could break every fork card

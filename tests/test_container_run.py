@@ -434,6 +434,11 @@ def test_http_server_without_a_command_is_refused():
         _wire(**{**HTTP, "runtime": {}})
 
 
+def test_http_server_openai_compatible_must_be_a_boolean():
+    with pytest.raises(ContainerManifestError, match="must be true or false"):
+        _wire(**{**HTTP, "runtime": {**HTTP["runtime"], "openai_compatible": "yes"}})
+
+
 def test_http_server_serves_embedded_placeholders():
     """``--port={port}`` is the common authoring shape (validate() accepts it), so it must
     serve SUBSTITUTED — a literal ``--port={port}`` at boot is the failure this kind exists

@@ -35,7 +35,7 @@ from .container_manifest import (
     card_retired_notes,
     hardware_chip_count,
 )
-from .launchers import launcher_for
+from .launchers import launcher_for, openai_compatible
 from .manifest import DEFAULT_PORT, Manifest
 
 PHASES = ["Resolve", "Stage", "Build", "Export"]
@@ -1350,7 +1350,8 @@ def serve_container(manifest: Manifest, *, profile_name: Optional[str] = None,
     card_rows = getattr(launcher, "card_rows", None)
     console.console.print(_ready_card(name, endpoint, what,
                                       card_rows(manifest, profile) if card_rows else None,
-                                      openai_compatible=launcher.OPENAI_COMPATIBLE))
+                                      openai_compatible=openai_compatible(
+                                          manifest.container.kind, manifest.container.runtime)))
 
 
 def _host_summary(reqs) -> Optional[str]:

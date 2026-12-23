@@ -960,7 +960,8 @@ class HttpServerLauncher:
     REQUIRED_SERVE_FIELDS = ("hardware", "mesh_device")
 
     # keys the manifest's ``runtime:`` block may contain for this kind
-    RUNTIME_KEYS = ("command", "ready_line", "packages", "lock", "wheels", "overrides")
+    RUNTIME_KEYS = ("command", "ready_line", "openai_compatible", "packages", "lock", "wheels",
+                    "overrides")
 
     # see VllmPluginLauncher.LOCK_EXCLUDES; only ttnn is built in-image for this kind.
     LOCK_EXCLUDES = ("ttnn",)
@@ -977,7 +978,7 @@ class HttpServerLauncher:
 
     # how the card describes what ``serve`` starts. Conservative by default: the kind
     # knows nothing about the API surface, so it claims nothing. A server that IS
-    # OpenAI-compatible says so in its card description.
+    # OpenAI-compatible says so with ``runtime.openai_compatible: true``.
     SERVER_DESC = "the model's own HTTP server"
     OPENAI_COMPATIBLE = False
     DEFAULT_PIPELINE_TAG: Optional[str] = None  # the author's API shape is their own
@@ -1045,6 +1046,12 @@ class HttpServerLauncher:
                     "in the tt-metal tree) or to source.extra_code (if it does not)."
                 )
 
+        if not isinstance(rt.get("openai_compatible", False), bool):
+            raise ContainerManifestError(
+                f"runtime.openai_compatible {rt['openai_compatible']!r} must be true or false: "
+                "true when the server answers /v1/chat/completions and /v1/models."
+            )
+
         ready_line = rt.get("ready_line")
         if ready_line is not None and (
             not isinstance(ready_line, str) or not ready_line.strip()
@@ -1054,6 +1061,10 @@ class HttpServerLauncher:
                 "log substring that marks this server's boot as done (default: "
                 f"{self.DEFAULT_READY_LINE!r})."
             )
+
+    def serves_openai(self, runtime: Dict[str, object]) -> bool:
+        """Whether the author declared the OpenAI chat API (``runtime.openai_compatible``)."""
+        return bool(runtime.get("openai_compatible", self.OPENAI_COMPATIBLE))
 
     # ---- build -----------------------------------------------------------------------
 
@@ -1392,8 +1403,8 @@ def launcher_for(kind: str):
 
 
 def openai_compatible(kind: str, runtime: Dict[str, object]) -> bool:
-    """Whether a package serves the OpenAI API: the kind's fact, or for a co-host group
-    whether it has a vLLM member."""
+    """Whether a package serves the OpenAI API: the kind's fact, or what an http-server
+    declares, or for a co-host group whether it has a vLLM member."""
     launcher = launcher_for(kind)
     per_group = getattr(launcher, "serves_openai", None)
     return per_group(runtime) if per_group else launcher.OPENAI_COMPATIBLE
